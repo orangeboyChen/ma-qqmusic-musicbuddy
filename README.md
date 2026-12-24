@@ -2,7 +2,7 @@
 
 [简体中文](./README.zh-CN.md)
 
-MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Spoken introductions use MA’s announcement API after you close the page. MA selects native mixing or pauses and restores playback according to the player’s capabilities.
+MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Spoken introductions continue after you close the page. The server mixes narration into MA’s music PCM stream, briefly lowering the music and restoring its volume afterward. Players receive one encoded stream; no announcement capability is required.
 
 This alpha plugin requires a connected QQ Music provider and an account with access to MusicBuddy. It has yet to be listed in the MA community catalog. Use the source installation below to test it.
 
@@ -29,7 +29,7 @@ For an existing development server, point `--dev-providers-dir` at the repositor
 | Setting | Effect |
 | --- | --- |
 | MusicBuddy | Off initially. Enables the companion for the active queue. Turning it off keeps the queue. |
-| Spoken introductions | Plays commentary through MA’s announcement API. |
+| Spoken introductions | Mixes commentary into the music stream on the server. |
 | Voice | Choose a voice here or in the original view’s 设置 panel. |
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
 | Narration domains | Advanced allowlist of QQ narration hosts. |
@@ -69,7 +69,7 @@ The browser test uses fixture responses and a silent queue. To preview the real 
 
 MA keeps QQ credentials on the server. Chat text, song identifiers and enabled narration requests go to QQ. Keep temporary provider page URLs private. QQ receives city queries. When needed, [Open-Meteo](https://open-meteo.com/) handles city searches and forecasts. If you grant device location access in a supported browser context, coordinates rounded to two decimal places go to [Nominatim](https://nominatim.openstreetmap.org/) for city lookup and Open-Meteo for weather. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music interfaces and the MA announcement API. Changes to these interfaces or QQ’s web build may require a plugin update.
+The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music interfaces and private PCM stream entry points, verified against MA 2.11.2 and the tested development build. Existing queue metadata, album artwork and lyrics remain attached to the original track. Audio already buffered by the player can delay narration; a stream started before the plugin was loaded is reopened at its current position to attach the mixer. Changes to these interfaces or QQ’s web build may require a plugin update.
 
 ## License
 

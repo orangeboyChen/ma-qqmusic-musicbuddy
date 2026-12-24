@@ -1,5 +1,6 @@
 """Boot an isolated MA server with the dev folder, without credentials or a player."""
 
+import asyncio
 import importlib
 import json
 import os
@@ -9,7 +10,8 @@ from unittest.mock import patch
 import pytest
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ProviderTier
+from music_assistant_models.enums import ContentType, ProviderTier
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player_queue import PlayerQueue
 
 
@@ -72,5 +74,42 @@ async def test_community_provider_boot(tmp_path):
                 )
                 assert response.status == 200
                 assert json.loads(response.body)["queue"]["tracks"] == []
+                # Exercise the real MA flow producer and its FFmpeg conversion with silence.
+                # It reaches the same PCM tap used by an HA media_player HTTP flow.
+                import numpy as np
+
+                from qqmusic_musicbuddy.stream_mix import _pack, _samples
+
+                fmt = AudioFormat(
+                    content_type=ContentType.PCM_S16LE,
+                    sample_rate=48000,
+                    bit_depth=16,
+                    channels=2,
+                )
+                music = _pack(np.full(4800 * 2, 0.4), fmt)
+
+                async def source(**kwargs):
+                    for _ in range(12):
+                        yield music
+
+                with patch.object(mass.streams.audio, "get_queue_flow_stream", side_effect=source):
+                    stream = mass.streams._flow_audio_input(queue, None, fmt, False, "test")
+                    assert await anext(stream) == music
+                    # 0.1 s of silent existing PCM still exercises resampling and ducking.
+                    speaking = asyncio.create_task(
+                        buddy._mixer.play("speaker", "song", bytes(4800))
+                    )
+                    await asyncio.sleep(0)
+                    output = await anext(stream)
+                    assert len(output) == len(music)
+                    values = _samples(output, fmt)
+                    assert values[-1] == pytest.approx(0.1, abs=0.0001)
+                    # Resume after the mixed chunk was delivered, then let the speech finish.
+                    await anext(stream)
+                    await speaking
+                    assert not buddy._mixer.pending
+                    await stream.aclose()
+                    assert not buddy._mixer.active
+
         finally:
             await buddy.unload()

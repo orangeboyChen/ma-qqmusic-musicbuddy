@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "Spoken introductions",
-      "description": "Play introductions through MA. Players mix or pause and resume according to their capabilities."
+      "description": "Mix introductions into the music stream on the server, lowering music during speech. No player announcement capability is required."
     },
     "timbre": {
       "label": "Voice"

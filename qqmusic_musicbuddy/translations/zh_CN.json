@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "语音播报",
-      "description": "通过 MA 播报解说，由播放器按能力混音或暂停后恢复音乐。"
+      "description": "在服务端将解说混入音乐流，解说期间降低音乐音量，无需播放器支持 announce。"
     },
     "timbre": {
       "label": "音色"

@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import wave
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -40,6 +37,7 @@ from qqmusic_api.core.request import CgiRequest
 from qqmusic_api.modules.song import SongQueryInfo
 
 from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program
+from .stream_mix import StreamMixer
 from .weather import city_weather, location_weather
 
 if TYPE_CHECKING:
@@ -89,37 +87,6 @@ class Conversation:
     account_id: str | None = None
     program: Program | None = None
     turn: str | None = None
-
-
-def _speech_wave(pcm: bytes) -> bytes:
-    """Make one WAV in memory for the announcement renderer."""
-    with BytesIO() as stream:
-        with wave.open(stream, "wb") as output:
-            output.setparams((1, 2, 24000, 0, "NONE", "NONE"))
-            output.writeframes(pcm)
-        return stream.getvalue()
-
-
-@asynccontextmanager
-async def _speech_source(pcm: bytes) -> AsyncGenerator[str]:
-    """The native renderer needs a short FFmpeg input URL. Serve only on loopback."""
-    audio = await asyncio.to_thread(_speech_wave, pcm)
-    path = f"/{uuid4().hex}.wav"
-
-    async def read(_request: web.Request) -> web.Response:
-        return web.Response(
-            body=audio, content_type="audio/wav", headers={"Cache-Control": "no-store"}
-        )
-
-    application = web.Application()
-    application.router.add_get(path, read)
-    runner = web.AppRunner(application, access_log=None, shutdown_timeout=1)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        yield f"http://127.0.0.1:{runner.addresses[0][1]}{path}"
-    finally:
-        await runner.cleanup()
 
 
 def build_client(provider: QQMusicProvider) -> MusicBuddy:
@@ -202,7 +169,8 @@ class MusicBuddyProvider(PluginProvider):
         self._playing: dict[str, tuple[str, str] | None] = {}
         self._last_spoken: dict[str, tuple[str, str]] = {}
         self._speech_retry: dict[str, float] = {}
-        self._announcing: set[str] = set()
+        self._mix_starting: set[str] = set()
+        self._mixer: StreamMixer | None = None
         self._row_ids: dict[str, int] = {}
         self._row_sequence = 0
         self._view: str | None = None
@@ -210,6 +178,8 @@ class MusicBuddyProvider(PluginProvider):
 
     async def loaded_in_mass(self) -> None:
         """Subscribe once MA has made the instance available."""
+        self._mixer = StreamMixer(self.mass.streams, self.logger)
+        self._mixer.install()
         self._unsubscribe = self.mass.subscribe(
             self._queue_event,
             (EventType.QUEUE_ADDED, EventType.QUEUE_ITEMS_UPDATED, EventType.QUEUE_UPDATED),
@@ -219,6 +189,9 @@ class MusicBuddyProvider(PluginProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         """Stop background work and forget the local UI on unload."""
+        if self._mixer:
+            self._mixer.close()
+            self._mixer = None
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
@@ -890,10 +863,10 @@ class MusicBuddyProvider(PluginProvider):
             return
         item = queue.current_item
         voice = self._voice(station)
-        # MA temporarily pauses the queue while handling a non-mixing announcement.
+        # Reopening a pre-existing stream can momentarily pause the same queue.
         prior = self._playing.get(queue_id)
         if (
-            queue_id in self._announcing
+            queue_id in self._mix_starting
             and station.get("enabled")
             and prior
             and voice == prior[1]
@@ -934,7 +907,7 @@ class MusicBuddyProvider(PluginProvider):
     async def _speak(
         self, queue_id: str, station: dict[str, Any], target: QueueItem, voice: str
     ) -> None:
-        """Give QQ's existing voice clip to MA's player-independent announcement API."""
+        """Mix QQ's speech into the music PCM before MA encodes it for the player."""
         try:
             async with asyncio.timeout(25):
                 client, song_id = await self._context(station, target)
@@ -967,18 +940,28 @@ class MusicBuddyProvider(PluginProvider):
             user = await self.mass.webserver.auth.get_user(station["user"])
             if not self._can_control(user, queue_id):
                 raise MusicBuddyError("Player access revoked")
-            async with _speech_source(pcm) as source:
-                self._announcing.add(queue_id)
+            if self._mixer is None:
+                raise MusicBuddyError("MusicBuddy stream mixer is not loaded")
+            # A stream opened before the plugin was installed has no tap. Reopen the
+            # same queue item at its current time to attach it without replacing metadata.
+            if not self._mixer.active.get(queue_id):
+                self._mix_starting.add(queue_id)
                 try:
                     with user_auth_context(user):
-                        await self.mass.players.play_announcement(
-                            player_id, url=source, pre_announce=False, volume_level=None
+                        await controller.play_index(
+                            queue_id,
+                            target.queue_item_id,
+                            seek_position=max(0, queue.corrected_elapsed_time),
                         )
-                    self._last_spoken[queue_id] = target.queue_item_id, voice
-                    self._speech_retry.pop(queue_id, None)
-                    self.logger.info("MusicBuddy narration finished")
+                    async with asyncio.timeout(15):
+                        while not self._mixer.active.get(queue_id):
+                            await asyncio.sleep(0.1)
                 finally:
-                    self._announcing.discard(queue_id)
+                    self._mix_starting.discard(queue_id)
+            await self._mixer.play(queue_id, target.queue_item_id, pcm)
+            self._last_spoken[queue_id] = target.queue_item_id, voice
+            self._speech_retry.pop(queue_id, None)
+            self.logger.info("MusicBuddy narration mixed into the music stream")
         except (
             ClientError,
             TimeoutError,
