@@ -316,6 +316,19 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     }).catch(() => callback?.(playerState()));
   }
 
+  // A sandbox without allow-forms blocks native submission before QQ's onSubmit runs.
+  // Both Enter and a tap activate the submit button. Forward one event to the original
+  // handler without navigating the frame or granting permission to submit other forms.
+  document.addEventListener("click", (event) => {
+    const button = event.target instanceof Element && event.target.closest("button.ai_radio_dialog_send");
+    if (!(button instanceof HTMLButtonElement) || button.type !== "submit" ||
+        button.disabled || event.defaultPrevented) return;
+    const form = button.form;
+    if (!form?.matches("form.ai_radio_dialog_input")) return;
+    event.preventDefault();
+    form.dispatchEvent(new SubmitEvent("submit", {bubbles: true, cancelable: true, submitter: button}));
+  }, true);
+
   // QQ renders a song button even when a reply mentions a title without an ID.
   document.addEventListener("click", (event) => {
     const button = event.target instanceof Element && event.target.closest(".ai_radio_dialog_song_title");

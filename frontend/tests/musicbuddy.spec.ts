@@ -66,11 +66,19 @@ test("shows the original view with its queue, chat, voice and device location", 
   }
   await page.setViewportSize({width: 1200, height: 900});
   await expect(frame.getByRole("list", {name: "待播列表"}).getByText("测试曲目 B")).toBeVisible();
+  const chatInput = frame.getByRole("textbox", {name: "聊天消息"});
+  await chatInput.fill("桥接聊天");
   const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat"));
   await frame.getByRole("button", {name: "提交原版消息"}).click();
   const submitted: unknown = (await chatRequest).postDataJSON();
   expect(submitted).toMatchObject({account_id: "qq-test", message: "桥接聊天", new_session: true});
   await expect(frame.getByText("你好。说说今天想听的歌。")).toBeVisible();
+  await expect(chatInput).toHaveValue("");
+  const secondMessage = page.waitForRequest((r) => r.url().endsWith("/chat"));
+  await chatInput.fill("换个心情");
+  await chatInput.press("Enter");
+  expect((await secondMessage).postDataJSON()).toMatchObject({message: "换个心情"});
+  await expect(chatInput).toHaveValue("");
   const voiceResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/voice"));
   await frame.getByRole("button", {name: "选择晋一"}).click();
   expect(await (await voiceResponse).json()).toEqual({voice: "timbre_jinyi"});
@@ -117,6 +125,14 @@ const fixtureRuntime = `
       exports.default = (root) => {
         root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside><div class="ai_radio_top_actions"></div><section class="ai_radio_reason" aria-hidden="false">测试解说</section><div id="story"></div><button id="diary">日记点歌</button>';
         const [chat, voice, weather, location, play] = root.querySelectorAll('button');
+        const form = document.createElement("form");
+        form.className = "ai_radio_dialog_input";
+        const input = document.createElement("input");
+        input.setAttribute("aria-label", "聊天消息");
+        chat.type = "submit";
+        chat.className = "ai_radio_dialog_send";
+        chat.replaceWith(form);
+        form.append(input, chat);
         const native = require(572).a;
         if (viewRequire(489).q.getUin()) {
           const service = new (require(496).a)();
@@ -136,10 +152,14 @@ const fixtureRuntime = `
             root.querySelector('ul').append(row);
           }
         }});
-        chat.onclick = async () => {
+        form.onsubmit = async (event) => {
+          event.preventDefault();
+          if (event.submitter !== chat || !input.value.trim()) return;
+          const text = input.value;
+          input.value = "";
           const service = new (require(496).a)();
           const [reply] = await service.request({module: 'music.aiAssistant.AiAssistantCtrlCenter',
-            method: 'AiAssist', param: {userMsgText: '桥接聊天'}});
+            method: 'AiAssist', param: {userMsgText: text}});
           root.querySelector('p').textContent = reply.data.respMsg.text;
         };
         voice.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'timbre_jinyi'},
