@@ -83,6 +83,45 @@ async def test_complete_initial_reply_keeps_original_track_item_id():
     assert call.await_count == 1
 
 
+async def test_chat_reads_structured_recommendations_from_poll():
+    text = "为你找到两首歌"
+    call = AsyncMock(
+        side_effect=[
+            {
+                "sessionID": "new",
+                "respMsg": {"msgId": "message", "musicContent": {"items": None}},
+            },
+            {
+                "retCode": 1,
+                "respMsg": [
+                    {
+                        **chunk(1, ""),
+                        "agentState": {"agentStateText": "正在挑选歌曲"},
+                    },
+                    {
+                        **chunk(2, text, True),
+                        "agentState": {"agentStateText": "正在挑选歌曲"},
+                        "musicContent": {
+                            "items": [
+                                {"itemId": 31, "ID": "", "mainText": "第一首"},
+                                {"itemId": 48, "ID": "", "mainText": "第二首"},
+                            ],
+                            "typeStr": "",
+                        },
+                    },
+                ],
+            },
+        ]
+    )
+    program = await MusicBuddy(call).chat(None, "来点轻音乐吧")
+    assert program.reply == text
+    assert program.progress == ("正在挑选歌曲",)
+    assert [(song.id, song.title) for song in program.songs] == [
+        (31, "第一首"),
+        (48, "第二首"),
+    ]
+
+
 async def test_weather_uses_native_city_and_public_fields():
     weather = {"AreaName": "北京", "Phenomena": "晴", "Temperature": "18"}
     call = AsyncMock(return_value={"rsp": {**weather, "extra": {}}})

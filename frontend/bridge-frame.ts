@@ -2,7 +2,7 @@
 import type {PlayerSnapshot, Weather} from "./api";
 
 type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
-type Reply = {turn: string; reply: string; songs: Array<{id: number; title: string}>};
+type Reply = {turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
 type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean; scene: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
   {action: "transport"; item: string | null; seek: number | null} |
@@ -139,7 +139,10 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           code: 0,
           data: {
             retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
-            respMsg: {text: originalReply(result), msgId: result.turn, chunkIdx: 0, isLastChunk: 1},
+            respMsg: {
+              text: originalReply(result), msgId: result.turn, chunkIdx: 0, isLastChunk: 1,
+              ...(result.progress?.length ? {agentState: {agentStateText: result.progress.join("\n")}} : {}),
+            },
           },
         };
       } catch (error) {

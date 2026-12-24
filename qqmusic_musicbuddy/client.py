@@ -7,7 +7,7 @@ import base64
 import binascii
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -45,6 +45,7 @@ class Program:
     session_id: str
     songs: tuple[Song, ...]
     reply: str
+    progress: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,12 +77,17 @@ def _song_marker(encoded: str) -> tuple[Song, ...]:
         result = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
     except (binascii.Error, ValueError) as err:
         raise MusicBuddyError("MusicBuddy returned a malformed song marker") from err
-    marker = _object(result, "song marker")
-    if marker.get("type", 0) not in (0, "0"):
+    return _songs_from_content(_object(result, "song marker"))
+
+
+def _songs_from_content(content: dict[str, Any]) -> tuple[Song, ...]:
+    if content.get("type", 0) not in (0, "0"):
         return ()
-    items = marker.get("items")
+    items = content.get("items")
+    if items is None:
+        return ()
     if not isinstance(items, list):
-        raise MusicBuddyError("MusicBuddy song marker is missing its item list")
+        raise MusicBuddyError("MusicBuddy returned an invalid song item list")
     songs: list[Song] = []
     for value in items:
         item = _object(value, "song entry")
@@ -139,21 +145,24 @@ class MusicBuddy:
                 _check_code(response, "retCode", "request")
                 message = _object(response.get("respMsg"), "reply")
                 if message.get("isLastChunk") == 1:
-                    songs, reply = _parse_reply(_chunk_text(message))
+                    songs, reply = _parse_reply(_chunk_text(message), _chunk_songs(message))
+                    progress = _chunk_progress(message)
                 else:
                     message_id = message.get("msgId")
                     if not isinstance(message_id, str) or not message_id:
                         raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
-                    songs, reply = await self._poll(message_id, message)
+                    songs, reply, progress = await self._poll(message_id, message)
         except TimeoutError as err:
             raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
 
         returned_session = response.get("sessionID", session_id)
         if not isinstance(returned_session, str) or not returned_session:
             raise MusicBuddyError("MusicBuddy did not return a usable session ID")
-        return Program(returned_session, songs[:limit], reply)
+        return Program(returned_session, songs[:limit], reply, progress)
 
-    async def _poll(self, message_id: str, initial: dict[str, Any]) -> tuple[tuple[Song, ...], str]:
+    async def _poll(
+        self, message_id: str, initial: dict[str, Any]
+    ) -> tuple[tuple[Song, ...], str, tuple[str, ...]]:
         text = _chunk_text(initial)
         initial_index = initial.get("chunkIdx")
         seen_index = (
@@ -161,6 +170,8 @@ class MusicBuddy:
         )
         cursor = max(0, seen_index)
         fragments = [text] if text else []
+        songs = list(_chunk_songs(initial))
+        progress = list(_chunk_progress(initial))
         while True:
             response = await self._call(
                 ASSISTANT_MODULE,
@@ -182,20 +193,18 @@ class MusicBuddy:
             for raw_chunk in messages:
                 chunk = _object(raw_chunk, "chunk")
                 index = chunk.get("chunkIdx")
-                text = chunk.get("text", "")
+                text = _chunk_text(chunk)
                 final = chunk.get("isLastChunk", False)
-                if (
-                    type(index) is not int
-                    or index < 0
-                    or not isinstance(text, str)
-                    or final not in (0, 1)
-                ):
+                if type(index) is not int or index < 0 or final not in (0, 1):
                     raise MusicBuddyError("MusicBuddy returned invalid chunk metadata")
                 if index > seen_index:
                     fragments.append(text)
+                    songs.extend(_chunk_songs(chunk))
+                    progress.extend(_chunk_progress(chunk))
                     seen_index = cursor = index
                 if final and index >= cursor:
-                    return _parse_reply("".join(fragments))
+                    tracks, reply = _parse_reply("".join(fragments), songs)
+                    return tracks, reply, tuple(dict.fromkeys(progress))
             await asyncio.sleep(POLL_INTERVAL)
 
     async def weather(self, city: str) -> dict[str, str]:
@@ -259,13 +268,32 @@ class MusicBuddy:
 
 def _chunk_text(chunk: dict[str, Any]) -> str:
     text = chunk.get("text", "")
+    if text == "":
+        text = chunk.get("textAtEnd", "")
     if not isinstance(text, str):
         raise MusicBuddyError("MusicBuddy returned invalid chunk text")
     return text
 
 
-def _parse_reply(text: str) -> tuple[tuple[Song, ...], str]:
+def _chunk_songs(chunk: dict[str, Any]) -> tuple[Song, ...]:
+    content = chunk.get("musicContent")
+    if content is None:
+        return ()
+    return _songs_from_content(_object(content, "music content"))
+
+
+def _chunk_progress(chunk: dict[str, Any]) -> tuple[str, ...]:
+    state = chunk.get("agentState")
+    if not isinstance(state, dict):
+        return ()
+    text = state.get("agentStateText")
+    return (text.strip(),) if isinstance(text, str) and text.strip() else ()
+
+
+def _parse_reply(text: str, structured_songs: Iterable[Song]) -> tuple[tuple[Song, ...], str]:
     songs: dict[int, Song] = {}
+    for song in structured_songs:
+        songs.setdefault(song.id, song)
     for marker in MUSIC_CONTENT.finditer(text):
         for song in _song_marker(marker[1]):
             songs.setdefault(song.id, song)

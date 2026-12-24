@@ -26,6 +26,7 @@ export type Coordinates = {latitude: number; longitude: number};
 const reply = z.object({
   turn: z.string(),
   reply: z.string(),
+  progress: z.optional(z.array(z.string())),
   songs: z.array(song),
 });
 

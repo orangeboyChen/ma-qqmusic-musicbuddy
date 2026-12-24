@@ -431,6 +431,7 @@ class MusicBuddyProvider(PluginProvider):
         return {
             "turn": conversation.turn,
             "reply": program.reply,
+            "progress": program.progress,
             "songs": [{"id": song.id, "title": song.title} for song in program.songs],
         }
 
