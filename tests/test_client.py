@@ -51,10 +51,15 @@ async def test_chat_resumes_native_session_and_parses_split_recommendations(monk
     module, method, params = call.await_args_list[0].args
     assert (module, method) == (ASSISTANT_MODULE, "AiAssist")
     assert params["sessionID"] == "prior-session"
-    assert params["clientState"] == {"currentSongID": 13}
+    assert params["clientState"] == {
+        "currentSongID": 13,
+        "chatInterface": 4,
+        "userInputType": 2,
+        "enableListenPartner": 1,
+    }
+    assert params["ctrlParams"] == {"disableStream": 0}
     assert "currentSongID" not in params
-    assert params["hintPayload"] == ""
-    assert params["userMsgClientKey"]
+    assert json.loads(params["hintPayload"])["userMsgClientKey"] == params["userMsgClientKey"]
     assert call.await_args.args[2]["lastChunkIdx"] == 0
 
 
@@ -70,6 +75,52 @@ async def test_new_conversation_can_chat_without_recommending_any_songs():
     assert program.session_id == "new"
     assert program.reply == "午安。"
     assert program.songs == ()
+
+
+@pytest.mark.parametrize("msg_type", [1001, 1002])
+async def test_final_replacement_supersedes_partial_content_and_progress(msg_type):
+    partial = {**chunk(1, "请升级" + marker((1, "Old"))), "agentState": {"agentStateText": "Old"}}
+    final = {**chunk(2, "请升级后再试", True), "msgType": msg_type}
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "s", "respMsg": {"msgId": "m"}},
+            {"retCode": 1, "respMsg": [partial, final]},
+        ]
+    )
+    result = await MusicBuddy(call).chat(None, "Test")
+    assert result.reply == "请升级后再试"
+    assert result.songs == result.progress == ()
+
+
+async def test_initial_recommendation_and_follow_up_hints_use_qq_message_ids():
+    call = AsyncMock(
+        side_effect=[
+            {
+                "sessionID": "s",
+                "userMsgID": "user",
+                "respMsg": {**chunk(0, "Hi", True), "msgId": "ai"},
+            },
+            {"hintList": [{"text": "More"}, {"text": "Link", "schemaUrl": "skip"}]},
+        ]
+    )
+    buddy = MusicBuddy(call)
+    result = await buddy.chat(None, "推荐歌曲", intent="plan_today")
+    params = call.await_args.args[2]
+    assert params["clientState"]["chatInterface"] == 3
+    assert "userInputType" not in params["clientState"]
+    assert json.loads(params["hintPayload"])["intent"] == "plan_today"
+    assert await buddy.hints(result) == [{"text": "More"}]
+    assert call.await_args.args == (
+        ASSISTANT_MODULE,
+        "GetHint",
+        {
+            "scenario": 5,
+            "sessionID": "s",
+            "lastUserMsgID": "user",
+            "lastAiMsgID": "ai",
+            "enableListenPartner": 1,
+        },
+    )
 
 
 async def test_complete_initial_reply_keeps_original_track_item_id():
@@ -234,3 +285,41 @@ async def test_poll_stops_for_an_unexpected_business_error():
     with pytest.raises(MusicBuddyError, match=r"poll failed \(code -12\)"):
         await MusicBuddy(call).chat("session", "Test")
     assert call.await_count == 2
+
+
+async def test_history_keeps_song_ids_and_removes_probes_and_private_fields():
+    call = AsyncMock(
+        return_value={
+            "msgList": [
+                {"msgType": 1, "text": "轮询请求"},
+                {"msgType": 2, "text": "unrelated"},
+                {"msgType": 1, "text": "Select", "hintPayload": '{"location":"private"}'},
+                {"msgType": 2, "text": "《Song》" + marker((42, "Song"))},
+            ]
+        }
+    )
+    history = await MusicBuddy(call).history("session")
+    assert len(history) == 2
+    assert history[-1]["songs"] == [{"id": 42, "title": "Song"}]
+    assert "private" not in str(history) and "unused" not in str(history)
+    assert history[-1]["text"] == "《Song》"
+
+
+async def test_diary_voices_and_intro():
+    call = AsyncMock(
+        side_effect=[
+            {"rsp": {"recentSongs": [{"songId": 42}]}},
+            {
+                "timbres": [
+                    {"id": "timbre_one", "name": "One", "image_url": "image", "description": "text"}
+                ]
+            },
+            {"status": 1, "text": "pending"},
+            {"status": 2, "text": " intro "},
+        ]
+    )
+    buddy = MusicBuddy(call)
+    assert (await buddy.companion("songs"))["recentSongs"] == [{"songId": 42}]
+    assert (await buddy.timbres())[0]["name"] == "One"
+    assert await buddy.song_text("session", 42) == ""
+    assert await buddy.song_text("session", 42) == "intro"

@@ -2,7 +2,7 @@
   "type": "plugin",
   "domain": "qqmusic_musicbuddy",
   "stage": "alpha",
-  "name": "QQ Music MusicBuddy",
+  "name": "QQ音乐 · 音乐搭子",
   "description": "Open the original QQ MusicBuddy interface in Music Assistant.",
   "codeowners": ["@orangeboyChen"],
   "requirements": ["qqmusic-api-python==0.9.1"],
@@ -10,7 +10,7 @@
   "multi_instance": false,
   "depends_on": "qqmusic",
   "page": {
-    "label": "QQ Music MusicBuddy",
+    "label": "QQ音乐 · 音乐搭子",
     "scope": "queues.control",
     "icon": "mdi-message-text-outline"
   }

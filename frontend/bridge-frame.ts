@@ -1,11 +1,13 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
+import {bindPhoneView} from "./mobile";
 import type {PlayerSnapshot, Weather} from "./api";
 
-type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
-type Reply = {turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
-type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean; scene: string} |
+type FrameState = {accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
+type FrameCommand = {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
+  {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
-  {action: "transport"; item: string | null; seek: number | null} |
+  {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string} |
   {action: "companion"; operation: "config" | "songs" | "story"; cursor: string};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
@@ -98,49 +100,96 @@ function loadScript(url: string): Promise<void> {
   });
 }
 
-function originalReply(result: Reply) {
-  if (!result.songs.length) {
-    if (/当前功能暂不可用.{0,8}请升级至最新版QQ音乐/.test(result.reply)) {
-      return "QQ 音乐暂未提供选歌结果。服务端提示“当前功能暂不可用，请升级至最新版本 QQ 音乐”。";
-    }
-    if (/^(根据你的喜好，我找到了以下歌曲|已为你精心挑选一批歌曲|为你找到一些超赞的音乐)[，,][^\n]*$/.test(result.reply.trim())) {
-      return "QQ 音乐搭子没有返回曲目，这次没有歌曲可加入待播列表。";
-    }
-    return result.reply;
-  }
-  const items = result.songs.map((song) => ({ID: String(song.id), itemId: song.id, mainText: song.title}));
-  const bytes = new TextEncoder().encode(JSON.stringify({type: 0, items}));
-  const data = btoa(String.fromCharCode(...bytes));
-  return `${result.reply}\n<music-content data="${data}"/>`;
-}
-
-function originalScene(hint: unknown, fallback: string) {
+function chatContext(hint: unknown, fallback: string) {
   if (typeof hint === "string" && hint) {
     try {
       const value: unknown = JSON.parse(hint);
-      if (value && typeof value === "object" && "scene_mode" in value && typeof value.scene_mode === "string") {
-        return value.scene_mode;
+      if (value && typeof value === "object") {
+        return {
+          scene: "scene_mode" in value && typeof value.scene_mode === "string" ? value.scene_mode : fallback,
+          intent: "intent" in value && typeof value.intent === "string" ? value.intent : "",
+        };
       }
-    } catch { /* The original view also supplies plain hints. */ }
+    } catch { /* QQ also supplies plain hints. */ }
   }
-  return fallback;
+  return {scene: fallback, intent: ""};
 }
 
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
   let scene = "";
+  const knownTitles = new Set<string>();
+  function normalize(title: string) {
+    return title.replace(/^《|》$/gu, "").replace(/\s+|[（(][^（）()]*[）)]/gu, "").toLowerCase();
+  }
+  // Rebuild only the title-to-ID bindings the QQ view needs. Never pass along
+  // stream URLs, deep links, tracking data or the full upstream message.
+  function dialogText(text: string, songs: Reply["songs"] = []) {
+    if (!songs.length || !text.includes("《")) return text;
+    const items = songs.map(({id, title}) => {
+      knownTitles.add(normalize(title));
+      return {itemId: id, mainText: title};
+    });
+    const bytes = new TextEncoder().encode(JSON.stringify({type: 0, items}));
+    return text + '<music-content data="' + btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")) + '"/>';
+  }
+  let revision = 0;
+  let sampled = performance.now();
+  function adopt(queue: PlayerSnapshot) {
+    state.queue = queue;
+    sampled = performance.now();
+    revision++;
+  }
+  function progress() {
+    const {current_id, tracks, elapsed, playing} = state.queue;
+    const totalDuration = (tracks.find((track) => track.id === current_id)?.duration ?? 0) * 1000;
+    const now = 1000 * elapsed + (playing ? performance.now() - sampled : 0);
+    return {currentTime: Math.round(Math.min(totalDuration, now)), totalDuration};
+  }
+  let finalChunk: {msgId: string; msgTimestampMs: number; text: string} | undefined;
   async function service({module, method, param = {}}: ServiceCall) {
+    if (module === assistant && method === "GetSessionHistory") {
+      const history = await send<Array<{text: string; msgType: number; songs?: Reply["songs"]}>>({action: "history"});
+      const msgList = history.map(({songs, ...message}) => ({
+        ...message, text: message.msgType === 2 ? dialogText(message.text, songs) : message.text,
+      }));
+      if (!state.enabled && !msgList.length) document.body.dataset.empty = "true";
+      return {code: 0, data: {retCode: 0, msgList}};
+    }
+    if (module === assistant && method === "PollMessageChunk" && finalChunk && param.msgID === finalChunk.msgId) {
+      const chunk = finalChunk;
+      finalChunk = undefined;
+      return {code: 0, data: {retCode: 1, respMsg: [{...chunk, chunkIdx: 1, isLastChunk: 1}]}};
+    }
     if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
       try {
+        const context = chatContext(param.hintPayload, scene);
+        if (context.intent === "proactive" || param.userMsgText.trim() === "轮询请求") {
+          // QQ's background probe must never become an ordinary utterance.
+          throw new Error("No background message");
+        }
+        if (!state.enabled) return {code: -1, msg: "请先打开右上角的音乐搭子。"};
         const result = await send<Reply>({
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
-          scene: originalScene(param.hintPayload, scene),
+          ...context,
         });
+        if (result.queue) {
+          adopt(result.queue);
+          const update = playerState();
+          for (const callback of listeners) callback(update);
+        }
+        const reply = dialogText(result.reply, result.songs);
+        const split = reply.indexOf("<agent-text");
+        finalChunk = undefined;
+        if (result.thinking_ms && result.answer_ms && split > 0) {
+          finalChunk = {msgId: result.turn, text: reply.slice(split), msgTimestampMs: result.answer_ms};
+        }
         return {
           code: 0,
           data: {
             retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
             respMsg: {
-              text: originalReply(result), msgId: result.turn, chunkIdx: 0, isLastChunk: 1,
+              text: finalChunk ? reply.slice(0, split) : reply, msgId: result.turn, chunkIdx: 0,
+              isLastChunk: finalChunk ? 0 : 1, msgTimestampMs: result.thinking_ms || Date.now(),
               ...(result.progress?.length ? {agentState: {agentStateText: result.progress.join("\n")}} : {}),
             },
           },
@@ -149,7 +198,10 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         return {code: -1, msg: error instanceof Error ? error.message : "音乐搭子暂时没有回应。"};
       }
     }
-    if (module === assistant && method === "GetHint") return {code: 0, data: {retCode: 0, hints: []}};
+    if (module === assistant && method === "GetHint" && typeof param.lastAiMsgID === "string") {
+      const hintList = await send({action: "hints", turn: param.lastAiMsgID}).catch(() => []);
+      return {code: 0, data: {retCode: 0, hintList}};
+    }
     if (module === "music.modio.ModioWeather" && method === "GetWeather" && typeof param.CityName === "string") {
       try {
         const data = await send<Weather>({action: "weather", city: param.CityName});
@@ -159,7 +211,8 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       }
     }
     if (module === "music.modio.ModioTTS" && method === "GetTimbreList") {
-      return {code: 0, data: {timbres: []}};
+      const timbres = await send({action: "timbres"}).catch(() => []);
+      return {code: 0, data: {timbres}};
     }
     if (module === companionModule) {
       const operation = method === "GetCompanionConfig" ? "config" : method === "GetCompanionSongHistory" ? "songs" :
@@ -190,8 +243,9 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
   }
 
   function playerState() {
-    const {tracks, current_id, elapsed, playing} = state.queue;
+    const {tracks, current_id, playing} = state.queue;
     const index = tracks.findIndex((track) => track.id === current_id);
+    document.body.style.setProperty("--mb-artist", JSON.stringify(tracks[index]?.artist ?? ""));
     const cover = tracks[index]?.cover;
     const currentCover = cover ? new URL(cover, window.location.origin).href : "";
     document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
@@ -200,35 +254,86 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       imgUrl: track.cover ? new URL(track.cover, window.location.origin).href : "", type: maQueueSongType,
     }));
     return {
-      cmd: 3, songList, status: playing ? 1 : 0, currentSongInfo: songList[index],
-      playProgress: {currentTime: elapsed * 1000, totalDuration: (tracks[index]?.duration ?? 0) * 1000},
+      cmd: 3, songList, description: state.queue.description ?? "", status: playing ? 1 : 0, currentSongInfo: songList[index],
+      playProgress: progress(),
     };
   }
 
   const listeners = new Set<StateListener>();
   let timer: number | undefined;
+  let clock: number | undefined;
   let refreshing = false;
   function subscribe(listener: StateListener) {
     listeners.add(listener);
     queueMicrotask(() => { if (listeners.has(listener)) listener(playerState()); });
+    clock ??= window.setInterval(() => {
+      if (document.hidden || !state.queue.playing) return;
+      const update = {cmd: 3, playProgress: progress()};
+      for (const callback of listeners) callback(update);
+    }, 200);
     timer ??= window.setInterval(() => {
       if (refreshing || document.hidden) return;
       refreshing = true;
-      void send<PlayerSnapshot>({action: "queue"}).then((queue) => {
-        state.queue = queue;
-        const update = playerState();
+      const started = revision;
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice}) => {
+        if (started !== revision) return;
+        const toggle = document.getElementById("mb-switch");
+        if (toggle instanceof HTMLButtonElement && !toggle.disabled) {
+          state.enabled = enabled;
+          toggle.setAttribute("aria-checked", String(enabled));
+        }
+        const voiceChanged = selectedVoice !== state.selectedVoice;
+        state.selectedVoice = selectedVoice;
+        const {elapsed: previousTime, ...previous} = state.queue;
+        const {elapsed, ...current} = queue;
+        const unchanged = !voiceChanged && JSON.stringify(previous) === JSON.stringify(current);
+        adopt(queue);
+        if (unchanged && (queue.playing || elapsed === previousTime)) return;
+        const update = {
+          ...playerState(),
+          ...(voiceChanged ? {timbre: selectedVoice ?? "", setting: settings(selectedVoice)} : {}),
+        };
         for (const callback of listeners) callback(update);
       }).catch(() => {}).finally(() => { refreshing = false; });
-    }, 5000);
+    }, 1500);
   }
 
   function unsubscribe(listener: StateListener) {
     listeners.delete(listener);
     if (!listeners.size) {
+      window.clearInterval(clock);
+      clock = undefined;
       window.clearInterval(timer);
       timer = undefined;
     }
   }
+
+  function settings(voice: string | null) {
+    return {
+      currentSkinId: "builtin-yuanbao",
+      [state.accountKey + "_voice_enabled"]: voice ? 1 : 0,
+      [state.accountKey + "_timbre"]: voice ?? "",
+    };
+  }
+
+  function transport(command: Extract<FrameCommand, {action: "transport"}>, callback?: NativeCall["callback"]) {
+    void send<PlayerSnapshot>(command).then((queue) => {
+      adopt(queue);
+      const update = playerState();
+      if (callback) callback(update);
+      else for (const listener of listeners) listener(update);
+    }).catch(() => callback?.(playerState()));
+  }
+
+  // QQ renders a song button even when a reply mentions a title without an ID.
+  document.addEventListener("click", (event) => {
+    const button = event.target instanceof Element && event.target.closest(".ai_radio_dialog_song_title");
+    if (!button) return;
+    const title = button.textContent.trim().replace(/^《|》$/gu, "");
+    if (!title || knownTitles.has(normalize(title))) return;
+    event.stopPropagation();
+    transport({action: "transport", item: null, seek: null, title});
+  }, true);
 
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
@@ -238,34 +343,68 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     }
     if (params.cmd === 3) {
       queueMicrotask(() => callback?.({
-        ...playerState(), setting: {guest_voice_enabled: state.selectedVoice ? 1 : 0},
+        ...playerState(), sessionId: "ma-musicbuddy", timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice),
       }));
     }
     if (params.cmd === 2 && typeof params.timbre === "string") {
+      if ((params.timbre || null) === state.selectedVoice) {
+        queueMicrotask(() => callback?.({timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice)}));
+        return;
+      }
       void send<{voice: string | null}>({action: "voice", voice: params.timbre || null}).then(({voice}) => {
+        revision++;
         state.selectedVoice = voice;
-        callback?.({timbre: voice ?? "", setting: {guest_voice_enabled: voice ? 1 : 0}});
+        callback?.({timbre: voice ?? "", setting: settings(voice)});
       }).catch(() => callback?.({timbre: state.selectedVoice ?? ""}));
     }
     if (params.cmd === 1 || (params.cmd === 2 && typeof params.seek === "number")) {
-      const track = params.type === maQueueSongType
-        ? state.queue.tracks.find((track) => track.id === params.songId)
-        : undefined;
+      const songId = Number(params.songId);
       const seek = typeof params.seek === "number" ? params.seek : null;
-      void send<PlayerSnapshot>({action: "transport", item: track?.queue_item_id ?? null, seek}).then((queue) => {
-        state.queue = queue;
-        const update = playerState();
-        if (callback) callback(update);
-        else for (const listener of listeners) listener(update);
-      }).catch(() => callback?.(playerState()));
+      if (params.type === 0 && Number.isSafeInteger(songId) && songId > 0 && seek === null) {
+        transport({action: "transport", item: null, seek, songId}, callback);
+        return;
+      }
+      const track = state.queue.tracks.find((entry) => entry.id === (songId || state.queue.current_id));
+      if (track) transport({action: "transport", item: track.queue_item_id, seek}, callback);
+      else callback?.(playerState());
     }
   }
   return {Service, native, subscribe, unsubscribe};
 }
 
 async function mount(root: HTMLElement) {
+  bindPhoneView();
   const send = client(await connect());
-  const bridge = adapters(send, await send<FrameState>({action: "state"}));
+  const state = await send<FrameState>({action: "state"});
+  const bridge = adapters(send, state);
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.id = "mb-switch";
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-checked", String(state.enabled));
+  toggle.textContent = "音乐搭子";
+  toggle.onclick = async () => {
+    toggle.disabled = true;
+    try {
+      const {enabled} = await send<{enabled: boolean}>({action: "enable", enabled: !state.enabled});
+      state.enabled = enabled;
+      toggle.setAttribute("aria-checked", String(enabled));
+      if (enabled && document.body.dataset.empty) location.reload();
+    } finally {
+      toggle.disabled = false;
+    }
+  };
+  let role: boolean | undefined;
+  const attach = () => {
+    const companion = !!root.querySelector(".ai_radio_page_companion");
+    if (role !== companion) {
+      role = companion;
+      window.parent.postMessage(role ? "mb:role" : "mb:classic", new URL(document.URL).origin);
+    }
+    const bar = root.querySelector(".ai_radio_top_actions, .ai_radio_companion_top_actions");
+    if (bar && toggle.parentElement !== bar) bar.append(toggle);
+  };
+  new MutationObserver(attach).observe(root, {childList: true, subtree: true});
 
   // QQ's browser helpers expect storage. The sandbox only gets temporary, empty stores.
   for (const name of ["localStorage", "sessionStorage"]) {
@@ -313,7 +452,13 @@ async function mount(root: HTMLElement) {
         const viewDependencies = new Proxy(require, {
           apply(load, _receiver, args: [number]) {
             const dependency = load(args[0]);
-            return args[0] === 494 ? {...dependency, e: true} : dependency;
+            // The diary uses the login helper to gate reads and namespace view settings.
+            // Only expose the MA source identifier. The sandbox has no QQ cookies.
+            if (args[0] === 489) {
+              const auth = "q" in dependency ? dependency.q : undefined;
+              return {...dependency, q: {...(typeof auth === "object" ? auth : {}), getUin: () => state.accountKey}};
+            }
+            return args[0] === 494 ? {...dependency, e: true, h: true} : dependency;
           },
         });
         originalView(module, exports, viewDependencies);
@@ -333,6 +478,7 @@ async function mount(root: HTMLElement) {
       Promise.all(musicBuddyChunks.map((id) => require.e(id))).then(() => {
         const component = require(623).default;
         qq.ReactDOM.createRoot(root).render(qq.React.createElement(component));
+
         resolve();
       }).catch(reject);
     }}, [[entryId]]]);

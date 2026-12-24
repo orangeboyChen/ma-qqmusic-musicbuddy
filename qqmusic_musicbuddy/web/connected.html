@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <script type="module" src="/qqmusic-musicbuddy/bridge-host.js"></script>
-  <title>QQ 音乐搭子原版 · Music Assistant</title>
+  <title>QQ音乐 · 音乐搭子原版 · Music Assistant</title>
   <style>
     html, body { margin: 0; height: 100%; background: #272139; color: #fff;
       font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
@@ -15,12 +15,47 @@
       padding: 8px 12px; border-radius: 12px; background: #302938; font-size: .875rem; }
     #account-field { top: 12px; left: 50%; transform: translateX(-50%); }
     #connection { left: 20px; bottom: 20px; max-width: calc(100% - 64px); }
+    .mb-phone svg { pointer-events: none; }
+    .mb-phone { display: none; }
+    @media (max-width: 720px) {
+      body {
+        --edge: clamp(12px, 5vw, 24px);
+        --dock: max(24px, env(safe-area-inset-bottom));
+        --glass: rgba(21, 20, 18, .48);
+        --hairline: 1px solid #ffffff42;
+      }
+      #mb-chat, #mb-queue { z-index: 8; }
+      #mb-chat, #mb-close, #mb-queue {
+        position: fixed; display: flex; box-sizing: border-box; align-items: center;
+        justify-content: center; height: 56px; width: 56px; padding: 0; margin: 0;
+        bottom: var(--dock); right: var(--edge); color: white; background: var(--glass);
+        border-radius: 30px; border: var(--hairline); backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px); cursor: pointer;
+      }
+      #mb-queue { right: calc(var(--edge) + 70px); width: 42px; border: 0; background: none; backdrop-filter: none; }
+      #mb-chat svg { fill: currentColor; }
+      body[data-panel="chat"] #mb-chat {
+        bottom: calc(var(--dock) + min(70dvh, 680px) + 8px); height: 40px; width: 40px;
+      }
+      body[data-panel="chat"] #mb-chat svg { display: none; }
+      body[data-panel="chat"] #mb-chat::before { content: ""; width: 11px; height: 11px; margin-top: -5px;
+        border: solid white; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+      body[data-panel="queue"] :is(#mb-queue, #mb-chat) { display: none; }
+      #js_app .ai_radio_queue, #mb-close { display: none; }
+      body[data-panel="queue"] #mb-dim { position: fixed; display: block; inset: 0 0 64dvh; background: #0007; z-index: 30; }
+      body[data-panel="queue"] #mb-close {
+        display: flex; bottom: calc(64dvh - 52px); width: 44px; height: 44px;
+        z-index: 32; border: 0; color: #373a3b; background: none;
+      }
+      body[data-role] .mb-phone, body[data-panel="chat"] #mb-queue { display: none !important; }
+      #mb-queue { -webkit-backdrop-filter: none; }
+    }
   </style>
 </head>
 <body>
   <label id="account-field" hidden>QQ 音乐账号 <select id="account"></select></label>
   <p id="connection" role="status" hidden></p>
-  <iframe id="original" title="QQ 音乐搭子原版" sandbox="allow-scripts allow-forms"
+  <iframe id="original" title="QQ音乐 · 音乐搭子原版" sandbox="allow-scripts allow-forms"
     referrerpolicy="no-referrer"></iframe>
 </body>
 </html>

@@ -5,12 +5,12 @@ const queueTrack = z.object({
   id: z.int(), queue_item_id: z.string(), title: z.string(), artist: z.string(), duration: z.number(), cover: z.string(),
 });
 const queue = z.object({
-  tracks: z.array(queueTrack), current_id: z.nullable(z.int()), elapsed: z.number(), playing: z.boolean(),
+  description: z.optional(z.string()), tracks: z.array(queueTrack), current_id: z.nullable(z.int()), elapsed: z.number(), playing: z.boolean(),
 });
 export type PlayerSnapshot = z.output<typeof queue>;
 
 const pageState = z.object({
-  accounts: z.array(option),
+  accounts: z.array(option), enabled: z.optional(z.boolean()),
   voices: z.array(option),
   selected_voice: z.nullable(z.string()),
   queue,
@@ -24,10 +24,10 @@ const weather = z.object({
 export type Weather = z.output<typeof weather>;
 export type Coordinates = {latitude: number; longitude: number};
 const reply = z.object({
-  turn: z.string(),
+  turn: z.string(), thinking_ms: z.optional(z.int()), answer_ms: z.optional(z.int()),
   reply: z.string(),
   progress: z.optional(z.array(z.string())),
-  songs: z.array(song),
+  songs: z.array(song), queue: z.optional(queue), queue_error: z.optional(z.string()),
 });
 
 const serverError = z.object({error: z.string()});
@@ -39,7 +39,7 @@ async function request<T>(
 ): Promise<T> {
   const providerPath = window.location.hash.slice(1);
   if (!/^\/provider_page\/[A-Za-z0-9_-]+\/$/.test(providerPath)) {
-    throw new Error("请从 Music Assistant 的插件菜单打开 QQ 音乐搭子。");
+    throw new Error("请从 Music Assistant 的插件菜单打开 QQ音乐 · 音乐搭子。");
   }
   const response = await fetch(
     providerPath + path,
@@ -70,8 +70,24 @@ export const api = {
   load() {
     return request("state", pageState);
   },
-  chat(message: string, accountId: string, newSession: boolean, scene: string) {
-    return request("chat", reply, {message, account_id: accountId, new_session: newSession, scene});
+  chat(message: string, accountId: string, newSession: boolean, scene: string, intent: string) {
+    return request("chat", reply, {message, account_id: accountId, new_session: newSession, scene, intent, sync_queue: true});
+  },
+  enable(enabled: boolean, accountId: string) {
+    return request("enabled", z.object({enabled: z.boolean()}), {enabled, account_id: accountId});
+  },
+  history(accountId: string) {
+    return request("history", z.array(z.object({
+      msgType: z.int(), songs: z.optional(z.array(song)), text: z.string(), msgTimestampMs: z.nullable(z.number()), hintPayload: z.string(),
+    })), {account_id: accountId});
+  },
+  timbres(accountId: string) {
+    return request("timbres", z.array(z.object({
+      id: z.string(), name: z.string(), description: z.string(), image_url: z.string(),
+    })), {account_id: accountId});
+  },
+  hints(turn: string) {
+    return request("hints", z.array(z.object({text: z.string()})), {turn});
   },
   setVoice(voice: string | null) {
     return request("voice", z.object({voice: z.nullable(z.string())}), {voice});
@@ -79,8 +95,8 @@ export const api = {
   weather(city: string, accountId: string, coordinates?: Coordinates) {
     return request("weather", weather, {city, account_id: accountId, ...coordinates});
   },
-  transport(item: string | null, seek: number | null) {
-    return request("transport", queue, {item, seek});
+  transport(item: string | null, seek: number | null, accountId: string, songId?: number, title?: string) {
+    return request("transport", queue, {item, seek, account_id: accountId, song_id: songId ?? null, title: title ?? null});
   },
   companion(operation: string, cursor: string, accountId: string) {
     return request("companion", z.record(z.string(), z.unknown()), {operation, cursor, account_id: accountId});

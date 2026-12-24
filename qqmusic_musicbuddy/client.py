@@ -9,7 +9,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
@@ -20,8 +20,9 @@ COMPANION_MODULE = "music.modio.ModioCompanion"
 MUSIC_CONTENT = re.compile(r'<music-content\b[^>]*\bdata="([^"]*)"[^>]*/>')
 MAX_POLL_SECONDS = 30
 POLL_INTERVAL = 0.5
-MAX_TRACKS = 8
+MAX_TRACKS = 10
 SCENES = frozenset({"work", "relax", "sleep", "exercise", "travel"})
+CHAT_INTENTS = frozenset({"plan_today", "welcomeback"})
 
 Call = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -46,6 +47,10 @@ class Program:
     songs: tuple[Song, ...]
     reply: str
     progress: tuple[str, ...] = ()
+    user_message_id: str = ""
+    assistant_message_id: str = ""
+    thinking_started_ms: int = 0
+    answer_started_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -119,50 +124,142 @@ class MusicBuddy:
         current_song_id: int = 0,
         limit: int = 2,
         scene: str = "",
+        intent: str = "",
     ) -> Program:
         """Send a turn and consume its chunks in order."""
+        if intent == "proactive" or prompt.strip() == "轮询请求":
+            raise MusicBuddyError("Background probes are not chat messages")
         if not prompt.strip():
             raise MusicBuddyError("Enter a message for MusicBuddy")
         if not 1 <= limit <= MAX_TRACKS or current_song_id < 0:
             raise MusicBuddyError(f"Use 1 to {MAX_TRACKS} tracks and a nonnegative song ID")
         try:
             async with asyncio.timeout(MAX_POLL_SECONDS):
-                client_key = str(uuid4())
-                hint_payload = (
-                    json.dumps({"scene_mode": scene, "userMsgClientKey": client_key})
-                    if scene in SCENES
-                    else ""
-                )
+                client_key = f"client_{int(time() * 1000)}_{uuid4().hex[:6]}"
+                hint = {"userMsgClientKey": client_key}
+                if scene in SCENES:
+                    hint["scene_mode"] = scene
+                state = {"enableListenPartner": 1, "currentSongID": current_song_id}
+                if intent in CHAT_INTENTS:
+                    hint["intent"] = intent
+                    state["chatInterface"] = 3
+                else:
+                    state.update(chatInterface=4, userInputType=2)
                 params = {
                     "userMsgText": prompt,
                     "userMsgClientKey": client_key,
-                    "hintPayload": hint_payload,
-                    "clientState": {"currentSongID": current_song_id},
+                    "hintPayload": json.dumps(hint),
+                    "clientState": state,
+                    "scenario": 0,
+                    "appEntrance": 0,
+                    "ctrlParams": {"disableStream": 0},
                 }
                 if session_id:
                     params["sessionID"] = session_id
                 response = await self._call(ASSISTANT_MODULE, "AiAssist", params)
                 _check_code(response, "retCode", "request")
                 message = _object(response.get("respMsg"), "reply")
+                message_id = message.get("msgId")
                 if message.get("isLastChunk") == 1:
                     songs, reply = _parse_reply(_chunk_text(message), _chunk_songs(message))
                     progress = _chunk_progress(message)
+                    thinking = answer = 0
                 else:
-                    message_id = message.get("msgId")
                     if not isinstance(message_id, str) or not message_id:
                         raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
-                    songs, reply, progress = await self._poll(message_id, message)
+                    songs, reply, progress, thinking, answer = await self._poll(message_id, message)
         except TimeoutError as err:
             raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
 
         returned_session = response.get("sessionID", session_id)
         if not isinstance(returned_session, str) or not returned_session:
             raise MusicBuddyError("MusicBuddy did not return a usable session ID")
-        return Program(returned_session, songs[:limit], reply, progress)
+        user_id = response.get("userMsgID")
+        return Program(
+            returned_session,
+            songs[:limit],
+            reply,
+            progress,
+            user_id if isinstance(user_id, str) else "",
+            message_id if isinstance(message_id, str) else "",
+            thinking,
+            answer,
+        )
+
+    async def history(self, session_id: str) -> list[dict[str, Any]]:
+        """Restore the original dialog without exposing identifiers or device context."""
+        try:
+            async with asyncio.timeout(10):
+                result = await self._call(
+                    ASSISTANT_MODULE, "GetSessionHistory", {"sessionID": session_id, "maxNum": 50}
+                )
+        except TimeoutError as err:
+            raise MusicBuddyError("History unavailable") from err
+        _check_code(result, "retCode", "history")
+        messages: list[dict[str, Any]] = []
+        skip = False
+        for entry in result.get("msgList") or ():
+            if not isinstance(entry, dict) or entry.get("msgType") not in (1, 2, 3):
+                continue
+            text = _chunk_text(entry)
+            intent = ""
+            try:
+                hint = json.loads(entry.get("hintPayload") or "{}")
+                if isinstance(hint, dict):
+                    intent = hint.get("intent", "")
+            except ValueError, TypeError:
+                pass
+            if entry["msgType"] == 1:
+                skip = text.strip() == "轮询请求" or intent == "proactive"
+            if skip or not text:
+                continue
+            try:
+                songs, text = _parse_reply(text, _chunk_songs(entry))
+            except MusicBuddyError:
+                # A malformed old card must not hide the rest of a conversation.
+                songs, text = (), MUSIC_CONTENT.sub("", text).strip()
+            messages.append(
+                {
+                    "msgType": entry["msgType"],
+                    "msgTimestampMs": entry.get("msgTimestampMs"),
+                    "text": text,
+                    "songs": [{"id": s.id, "title": s.title} for s in songs],
+                    "hintPayload": json.dumps({"intent": intent}) if intent else "",
+                }
+            )
+        return messages
+
+    async def hints(self, program: Program) -> list[dict[str, str]]:
+        """Fetch follow-up prompts for the server's latest pair of messages."""
+        if not program.user_message_id or not program.assistant_message_id:
+            return []
+        params = {
+            "scenario": 5,
+            "sessionID": program.session_id,
+            "lastUserMsgID": program.user_message_id,
+            "lastAiMsgID": program.assistant_message_id,
+            "enableListenPartner": 1,
+        }
+        try:
+            async with asyncio.timeout(6):
+                response = await self._call(ASSISTANT_MODULE, "GetHint", params)
+        except TimeoutError, MusicBuddyError:
+            return []
+        items = response.get("hintList")
+        if response.get("retCode", 0) != 0 or not isinstance(items, list):
+            return []
+        return [
+            {"text": item["text"]}
+            for item in items
+            if isinstance(item, dict)
+            and not item.get("schemaUrl")
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+        ]
 
     async def _poll(
         self, message_id: str, initial: dict[str, Any]
-    ) -> tuple[tuple[Song, ...], str, tuple[str, ...]]:
+    ) -> tuple[tuple[Song, ...], str, tuple[str, ...], int, int]:
         text = _chunk_text(initial)
         initial_index = initial.get("chunkIdx")
         seen_index = (
@@ -172,6 +269,8 @@ class MusicBuddy:
         fragments = [text] if text else []
         songs = list(_chunk_songs(initial))
         progress = list(_chunk_progress(initial))
+        thinking = int(time() * 1000) if progress or "<agent-step" in text else 0
+        answer = 0
         while True:
             response = await self._call(
                 ASSISTANT_MODULE,
@@ -190,6 +289,7 @@ class MusicBuddy:
             messages = response.get("respMsg")
             if not isinstance(messages, list) or not messages:
                 raise MusicBuddyError("MusicBuddy returned an invalid chunk list")
+            previous_index = seen_index
             for raw_chunk in messages:
                 chunk = _object(raw_chunk, "chunk")
                 index = chunk.get("chunkIdx")
@@ -198,14 +298,32 @@ class MusicBuddy:
                 if type(index) is not int or index < 0 or final not in (0, 1):
                     raise MusicBuddyError("MusicBuddy returned invalid chunk metadata")
                 if index > seen_index:
+                    # The WebView treats 1001/1002 as replacements for the partial reply.
+                    if chunk.get("msgType") in (1001, 1002):
+                        fragments.clear()
+                        songs.clear()
+                        progress.clear()
+                        thinking = answer = 0
+                    arrived = int(time() * 1000)
+                    if not thinking and (_chunk_progress(chunk) or "<agent-step" in text):
+                        thinking = arrived
+                    if thinking and not answer and "<agent-text" in text:
+                        answer = arrived
                     fragments.append(text)
                     songs.extend(_chunk_songs(chunk))
                     progress.extend(_chunk_progress(chunk))
                     seen_index = cursor = index
                 if final and index >= cursor:
                     tracks, reply = _parse_reply("".join(fragments), songs)
-                    return tracks, reply, tuple(dict.fromkeys(progress))
-            await asyncio.sleep(POLL_INTERVAL)
+                    return (
+                        tracks,
+                        reply,
+                        tuple(dict.fromkeys(progress)),
+                        thinking,
+                        answer or int(time() * 1000),
+                    )
+            if previous_index == seen_index:
+                await asyncio.sleep(POLL_INTERVAL)
 
     async def weather(self, city: str) -> dict[str, str]:
         """Read the same weather fields used by the original MusicBuddy panel."""
@@ -236,6 +354,42 @@ class MusicBuddy:
             raise MusicBuddyError("陪伴内容请求超时。") from err
         _check_code(response, "code", "companion")
         return _object(response.get("rsp", response), "companion data")
+
+    async def timbres(self) -> list[dict[str, str]]:
+        """Use QQ's voice catalogue with the fields the original settings panel reads."""
+        try:
+            async with asyncio.timeout(6):
+                result = await self._call("music.modio.ModioTTS", "GetTimbreList", {})
+        except TimeoutError, MusicBuddyError:
+            return []
+        entries = result.get("timbres")
+        if not isinstance(entries, list):
+            return []
+        return [
+            {
+                key: value
+                for key in ("id", "name", "description", "image_url")
+                if isinstance(value := item.get(key), str)
+            }
+            for item in entries
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"].startswith("timbre_")
+            and item.get("name")
+        ]
+
+    async def song_text(self, session_id: str, song_id: int) -> str:
+        """Get the current song's introduction even if spoken output is off."""
+        try:
+            async with asyncio.timeout(6):
+                response = await self._call(
+                    NARRATION_MODULE, "GetSongText", {"session_id": session_id, "songid": song_id}
+                )
+        except TimeoutError as err:
+            raise MusicBuddyError("Song introduction timed out") from err
+        _check_code(response, "code", "introduction")
+        text = response.get("text")
+        return text.strip() if isinstance(text, str) and response.get("status") == 2 else ""
 
     async def narration(self, session_id: str, song_id: int, timbre_id: str) -> Narration:
         """Resolve existing QQ narration for one MusicBuddy recommendation."""

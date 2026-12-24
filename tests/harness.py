@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from music_assistant_models.config_entries import ProviderConfig
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.provider import ProviderManifest
 
 
@@ -18,6 +18,12 @@ class PluginBase:
         self.domain = manifest.domain
         self.config = config
         self.instance_id = "musicbuddy-test"
+
+    async def update_config(self, config, changed_keys):
+        self.config = config
+
+    def to_dict(self):
+        return {"domain": self.domain}
 
 
 class QQSource:
@@ -56,17 +62,24 @@ def make_rig(monkeypatch):
     sys.modules[
         "music_assistant.controllers.webserver.helpers.auth_middleware"
     ].get_current_user = lambda: user
+    sys.modules["music_assistant.controllers.webserver.helpers.auth_middleware"].has_scope = (
+        lambda *_: False
+    )
     monkeypatch.delitem(sys.modules, "qqmusic_musicbuddy.provider", raising=False)
     provider_module = importlib.import_module("qqmusic_musicbuddy.provider")
     account = QQSource()
     items = [
         SimpleNamespace(
+            userid="alice",
+            media_type=MediaType.TRACK,
             queue_item_id="fixture-a",
             name="测试曲目 A",
             media_item=SimpleNamespace(
                 provider_mappings=[
                     SimpleNamespace(
                         provider_domain="filesystem_local",
+                        provider_instance="local",
+                        item_id="fixture",
                         available=True,
                     )
                 ]
@@ -75,11 +88,18 @@ def make_rig(monkeypatch):
             duration=165,
         ),
         SimpleNamespace(
+            userid="alice",
+            media_type=MediaType.TRACK,
             queue_item_id="fixture-b",
             name="测试曲目 B",
             media_item=SimpleNamespace(
                 provider_mappings=[
-                    SimpleNamespace(provider_domain="filesystem_local", available=True)
+                    SimpleNamespace(
+                        provider_domain="filesystem_local",
+                        provider_instance="local",
+                        item_id="fixture",
+                        available=True,
+                    )
                 ],
             ),
             image=SimpleNamespace(provider="fixture", path="next-cover.png"),
@@ -116,13 +136,18 @@ def make_rig(monkeypatch):
 
     queues = SimpleNamespace(
         all_queues=lambda: [player],
+        get=lambda key: player if key == player.queue_id else None,
         items=lambda _queue_id, limit=500, offset=0: items[offset : offset + limit],
         play_index=AsyncMock(side_effect=play_index),
         resume=AsyncMock(side_effect=resume),
         pause=AsyncMock(side_effect=pause),
         play_media=AsyncMock(),
     )
+    settings = {}
     mass = SimpleNamespace(
+        create_task=lambda coroutine, **kwargs: coroutine.close(),
+        config=SimpleNamespace(get=settings.get, set=settings.__setitem__),
+        subscribe=lambda *_: lambda: None,
         player_queues=queues,
         metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, path: f"fixture-{path[:-4]}"),
         get_providers_for_user=lambda user: [account],

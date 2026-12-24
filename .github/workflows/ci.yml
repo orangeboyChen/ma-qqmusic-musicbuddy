@@ -55,3 +55,31 @@ jobs:
       - run: uv sync --locked
       - run: bun run playwright install --with-deps chromium --only-shell
       - run: bun run test:browser
+
+  integrated-view:
+    name: MA sidebar integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: music-assistant/frontend
+          ref: 04fc9525354bae5fcd340637cc963b46ccdb2ae6 # 2.17.412
+          path: ma-frontend
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ma-frontend/package.json
+      - name: Check menu integration against the matching MA client
+        working-directory: ma-frontend
+        run: |
+          git apply ../integrations/ma-frontend.patch
+          pnpm install --frozen-lockfile
+          pnpm exec vue-tsc --noEmit
+          pnpm exec vitest run src/helpers/provider_pages.test.ts tests/components/navigation

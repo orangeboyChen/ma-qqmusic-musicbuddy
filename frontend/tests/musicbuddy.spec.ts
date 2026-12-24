@@ -24,11 +24,37 @@ test("shows the original view with its queue, chat, voice and device location", 
   await page.goto("/");
   await expect(page).toHaveURL(/\/qqmusic-musicbuddy\/view#\/provider_page\/local-preview\/$/);
   await expect(page.getByRole("link", {name: "返回联调页"})).toHaveCount(0);
-  const frame = page.frameLocator("iframe[title='QQ 音乐搭子原版']");
+  const frame = page.frameLocator("iframe[title='QQ音乐 · 音乐搭子原版']");
   await expect(frame.locator("html")).toHaveCSS("background-color", "rgb(39, 33, 57)");
   await expect(frame.locator("body")).toHaveCSS("color", "rgb(255, 255, 255)");
   await expect(frame.locator("body")).toHaveCSS("--current-cover", /\/imageproxy\/fixture-cover/);
   await expect(page.getByRole("status")).toBeHidden();
+  const toggle = frame.getByRole("switch", {name: "音乐搭子"});
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(frame.getByText("测试事件")).toBeVisible();
+  const direct = page.waitForRequest((request) => request.url().endsWith("/transport"));
+  await frame.getByRole("button", {name: "日记点歌"}).click();
+  expect((await direct).postDataJSON()).toMatchObject({account_id: "qq-test", song_id: 101, item: null});
+  await page.setViewportSize({width: 393, height: 852});
+  await expect(frame.locator(".ai_radio_reason")).toBeVisible();
+  await page.getByRole("button", {name: "播放列表"}).click();
+  await expect(frame.locator("body")).toHaveAttribute("data-panel", "queue");
+  await expect(frame.locator(".ai_radio_reason")).toBeHidden();
+  await page.getByRole("button", {name: "收起列表"}).click();
+  await expect(frame.locator("body")).toHaveAttribute("data-panel", "player");
+  for (const [start, end, panel] of [[330, 40, "chat"], [40, 330, "player"]] as const) {
+    await frame.locator("body").evaluate((body, positions) => {
+      const touch = (clientX: number) => new Touch({identifier: 1, target: body, clientX, clientY: 250});
+      body.dispatchEvent(new TouchEvent("touchstart", {bubbles: true, touches: [touch(positions.start)]}));
+      body.dispatchEvent(new TouchEvent("touchend", {bubbles: true, changedTouches: [touch(positions.end)]}));
+    }, {start, end});
+    await expect(frame.locator("body")).toHaveAttribute("data-panel", panel);
+  }
+  await page.setViewportSize({width: 1200, height: 900});
   await expect(frame.getByRole("list", {name: "待播列表"}).getByText("测试曲目 B")).toBeVisible();
   const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat"));
   await frame.getByRole("button", {name: "提交原版消息"}).click();
@@ -79,11 +105,20 @@ const fixtureRuntime = `
   }};
   require.e = async (id) => {
     if (id !== 24) return;
-    window.webpackJsonp.push([[24], {491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports) => {
+    window.webpackJsonp.push([[24], {489: (_, exports) => { exports.q = {getUin: () => ""}; }, 491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports, viewRequire) => {
       exports.default = (root) => {
-        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside>';
+        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside><div class="ai_radio_top_actions"></div><section class="ai_radio_reason" aria-hidden="false">测试解说</section><div id="story"></div><button id="diary">日记点歌</button>';
         const [chat, voice, weather, location, play] = root.querySelectorAll('button');
         const native = require(572).a;
+        if (viewRequire(489).q.getUin()) {
+          const service = new (require(496).a)();
+          service.request({module:"music.modio.ModioCompanion", method:"GetCompanionStory"})
+            .then(([reply]) => { root.querySelector("#story").textContent = reply.data.stories[0].title; });
+          root.querySelector("#diary").onclick = async () => {
+            const [reply] = await service.request({module:"music.modio.ModioCompanion", method:"GetCompanionSongHistory"});
+            native({cmd:"AIRadioUpdate", params: {cmd: 1, type: 0, songId: reply.data.recentSongs[0].songId}});
+          };
+        }
         require(491).a.onAIRadioUpdate(() => {});
         native({cmd: 'AIRadioUpdate', params: {cmd: 3}, callback: ({songList}) => {
           play.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 1, songId: songList[0].id, type: songList[0].type}});

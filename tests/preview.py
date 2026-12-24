@@ -28,7 +28,7 @@ FIXTURE_COVERS = {
 class FixtureBuddy:
     """Return safe, deterministic recommendation fixtures."""
 
-    async def chat(self, session_id, prompt, *, limit, scene=""):
+    async def chat(self, session_id, prompt, *, limit, scene="", intent=""):
         if not session_id:
             return Program("preview-session", (), "你好。说说今天想听的歌。")
         return Program(
@@ -36,6 +36,15 @@ class FixtureBuddy:
             (Song(101, "测试曲目 A"), Song(102, "测试曲目 B")),
             f"收到。这是「{prompt}」的两条模拟推荐。",
         )
+
+    async def history(self, session_id):
+        return []
+
+    async def timbres(self):
+        return []
+
+    async def hints(self, program):
+        return []
 
     async def narration(self, session_id, song_id, timbre_id):
         # The fake MA queue records the stream reference without fetching audio.
@@ -45,6 +54,10 @@ class FixtureBuddy:
         return {"AreaName": city, "Phenomena": "晴", "Temperature": "18"}
 
     async def companion(self, operation, cursor):
+        if operation == "songs":
+            return {"recentSongs": [{"songId": 101, "songName": "测试曲目 A"}]}
+        if operation == "story":
+            return {"stories": [{"title": "测试事件"}]}
         raise MusicBuddyError("预览没有连接 QQ 陪伴资料。")
 
 
@@ -54,6 +67,19 @@ def preview(monkeypatch):
     rig.account.get_track.side_effect = lambda song_id: SimpleNamespace(
         item_id=song_id, name=f"测试曲目 {song_id}", available=True
     )
+    rig.account._qq_song = SimpleNamespace(query_song=lambda entries: fixture_tracks(entries))
+
+    async def fixture_tracks(entries):
+        return SimpleNamespace(
+            tracks=[
+                SimpleNamespace(
+                    id=e.id, mid=str(e.id), model_dump=lambda key=e.id: {"item_id": str(key)}
+                )
+                for e in entries
+            ]
+        )
+
+    rig.account._parse_track = lambda info: SimpleNamespace(**info, available=True)
     rig.module.build_client = lambda account: FixtureBuddy()
 
     async def fixture_location(_http, _latitude, _longitude):
@@ -86,6 +112,13 @@ def preview(monkeypatch):
 
     async def start(_app):
         await rig.provider.handle_async_init()
+        rig.provider._stations["speaker"] = {
+            "enabled": True,
+            "user": "alice",
+            "session": "",
+            "account": "qq-test",
+            "songs": {},
+        }
 
     async def home(_request):
         raise web.HTTPFound(PAGE)
