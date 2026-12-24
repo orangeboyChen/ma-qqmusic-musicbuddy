@@ -323,3 +323,30 @@ async def test_diary_voices_and_intro():
     assert (await buddy.timbres())[0]["name"] == "One"
     assert await buddy.song_text("session", 42) == ""
     assert await buddy.song_text("session", 42) == "intro"
+
+
+async def test_continuation_matches_native_intent_and_resumes_only_its_reply():
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "same-session", "respMsg": {"msgId": "continuation"}},
+            {"retCode": 1, "respMsg": [chunk(0, marker((42, "Next")), True)]},
+        ]
+    )
+    program = await MusicBuddy(call).continue_program(
+        "same-session",
+        13,
+        context={"scene_mode": "relax", "current_track": {"song_id": 13, "song_name": "Now"}},
+    )
+    module, method, params = call.await_args_list[0].args
+    assert (module, method) == (ASSISTANT_MODULE, "AiAssist")
+    assert params["sessionID"] == "same-session"
+    assert params["userMsgText"] == "推荐歌曲"
+    assert params["clientState"] == {"currentSongID": 13}
+    assert json.loads(params["hintPayload"]) == {
+        "intent": "continue",
+        "scene_mode": "relax",
+        "current_track": {"song_id": 13, "song_name": "Now"},
+    }
+    assert call.await_args_list[1].args[1] == "PollMessageChunk"
+    assert call.await_args_list[1].args[2]["msgID"] == "continuation"
+    assert [song.id for song in program.songs] == [42]

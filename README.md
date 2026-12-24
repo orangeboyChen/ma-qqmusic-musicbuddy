@@ -34,9 +34,13 @@ For an existing development server, point `--dev-providers-dir` at the repositor
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
 | Narration domains | Advanced allowlist of QQ narration hosts. |
 
-Try asking for a recommendation. Check the upcoming items in MA after the reply. The plugin keeps the current track and items the player has already committed to. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
+Try asking for a recommendation. A returned playlist replaces the queue and immediately starts its first track, preserving recommendation order. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
 
 On phones, swipe left for chat, swipe right to return and tap the list icon for the queue sheet. Use the weather panel to select a city manually when the MA sandbox blocks device location.
+
+When the remaining queue, including the current track, reaches four songs, background continuation uses the native Mac `continue` intent and appends recommendations without interrupting playback. It works with the page closed and speech disabled. Failed attempts retry on playback events after at least 60 seconds; disabling MusicBuddy, stopping playback or changing sessions discards obsolete results.
+
+Browser location requires HTTPS and permission. A sandboxed provider page first opens a local top-level permission helper and returns to the original view after consent; the QQ view remains sandboxed. Denied permission leaves manual city selection available. The in-app bridge can request location from its trusted outer page.
 
 ## Optional in-app sidebar
 

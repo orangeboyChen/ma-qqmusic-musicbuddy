@@ -38,6 +38,9 @@ const maQueueSongType = -1;
 
 function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
   const items = new Map<string, string>();
+  if (document.querySelector('meta[name="mb-location-approved"]')) {
+    items.set("ai_radio_weather_authorized", "1");
+  }
   return {
     getItem: (key) => items.get(key) ?? null,
     setItem: (key, value) => { items.set(key, value); },
@@ -56,7 +59,8 @@ function connect(): Promise<MessagePort> {
     }, 5000);
     function receive(event: MessageEvent<unknown>) {
       const port = event.ports[0];
-      if (event.source !== window.parent || event.origin !== "null" ||
+      const maOrigin = document.querySelector<HTMLMetaElement>('meta[name="ma-origin"]')?.content;
+      if (event.source !== window.parent || (event.origin !== "null" && event.origin !== maOrigin) ||
           event.data !== "musicbuddy:connect" || !port) return;
       window.clearTimeout(timer);
       window.removeEventListener("message", receive);

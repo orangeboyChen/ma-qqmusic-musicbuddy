@@ -144,6 +144,8 @@ def preview(monkeypatch):
     from os import environ
 
     rig.provider.mass.storage_path = environ.get("MUSICBUDDY_VIEW_DIR", "/nonexistent")
+    app.router.add_get("/musicbuddy/location/", rig.provider._location_page)
+    app.router.add_get("/musicbuddy/location/location.js", rig.provider._location_page)
     app.router.add_get("/", home)
     app.router.add_get("/imageproxy/{asset}", cover)
     app.router.add_route("*", PAGE + "{tail:.*}", page)

@@ -133,18 +133,42 @@ class MusicBuddy:
             raise MusicBuddyError("Enter a message for MusicBuddy")
         if not 1 <= limit <= MAX_TRACKS or current_song_id < 0:
             raise MusicBuddyError(f"Use 1 to {MAX_TRACKS} tracks and a nonnegative song ID")
+        client_key = f"client_{int(time() * 1000)}_{uuid4().hex[:6]}"
+        hint = {"userMsgClientKey": client_key}
+        if scene in SCENES:
+            hint["scene_mode"] = scene
+        state = {"enableListenPartner": 1, "currentSongID": current_song_id}
+        if intent in CHAT_INTENTS:
+            hint["intent"] = intent
+            state["chatInterface"] = 3
+        else:
+            state.update(chatInterface=4, userInputType=2)
+        return await self._turn(session_id, prompt, client_key, hint, state, limit)
+
+    async def continue_program(
+        self, session_id: str, current_song_id: int, *, context: dict[str, Any] | None = None
+    ) -> Program:
+        """Use the native Mac refill intent, rather than inventing a chat probe."""
+        if not session_id or current_song_id <= 0:
+            raise MusicBuddyError("Continuation needs an existing session and current song")
+        client_key = f"client_{int(time() * 1000)}_{uuid4().hex[:6]}"
+        hint = dict(context or {})
+        hint["intent"] = "continue"
+        return await self._turn(
+            session_id, "推荐歌曲", client_key, hint, {"currentSongID": current_song_id}, MAX_TRACKS
+        )
+
+    async def _turn(
+        self,
+        session_id: str | None,
+        prompt: str,
+        client_key: str,
+        hint: dict[str, Any],
+        state: dict[str, Any],
+        limit: int,
+    ) -> Program:
         try:
             async with asyncio.timeout(MAX_POLL_SECONDS):
-                client_key = f"client_{int(time() * 1000)}_{uuid4().hex[:6]}"
-                hint = {"userMsgClientKey": client_key}
-                if scene in SCENES:
-                    hint["scene_mode"] = scene
-                state = {"enableListenPartner": 1, "currentSongID": current_song_id}
-                if intent in CHAT_INTENTS:
-                    hint["intent"] = intent
-                    state["chatInterface"] = 3
-                else:
-                    state.update(chatInterface=4, userInputType=2)
                 params = {
                     "userMsgText": prompt,
                     "userMsgClientKey": client_key,
@@ -170,7 +194,6 @@ class MusicBuddy:
                     songs, reply, progress, thinking, answer = await self._poll(message_id, message)
         except TimeoutError as err:
             raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
-
         returned_session = response.get("sessionID", session_id)
         if not isinstance(returned_session, str) or not returned_session:
             raise MusicBuddyError("MusicBuddy did not return a usable session ID")

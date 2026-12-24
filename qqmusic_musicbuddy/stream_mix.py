@@ -14,6 +14,12 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import AudioFormat
 
+FormatKey = tuple[str, int, int, int]
+
+
+def format_key(fmt: AudioFormat) -> FormatKey:
+    return fmt.content_type.value, fmt.sample_rate, fmt.channels, fmt.bit_depth
+
 
 @dataclass(eq=False)
 class Speech:
@@ -23,6 +29,7 @@ class Speech:
     consumed: bool = False
     receivers: set[int] = field(default_factory=set)
     completed: set[int] = field(default_factory=set)
+    conversions: dict[FormatKey, asyncio.Task[bytes]] = field(default_factory=dict)
 
 
 @dataclass
@@ -41,6 +48,8 @@ class StreamMixer:
         self.logger = logger
         self.pending: dict[str, Speech] = {}
         self.active: dict[str, set[int]] = {}
+        self.formats: dict[int, tuple[str | None, AudioFormat]] = {}
+        self.preparing: set[Speech] = set()
         self.hooks: dict[str, tuple[Any, Any]] = {}
         self.closed = False
 
@@ -69,6 +78,9 @@ class StreamMixer:
         self.closed = True
         for queue_id in tuple(self.pending):
             self.cancel(queue_id)
+        for speech in tuple(self.preparing):
+            for task in speech.conversions.values():
+                task.cancel()
         for name, (original, wrapper) in self.hooks.items():
             if getattr(self.streams, name) is wrapper:
                 setattr(self.streams, name, original)
@@ -77,19 +89,56 @@ class StreamMixer:
     def cancel(self, queue_id: str) -> None:
         if speech := self.pending.pop(queue_id, None):
             speech.finished.set()
+            for task in speech.conversions.values():
+                task.cancel()
+
+    def _conversion(self, speech: Speech, fmt: AudioFormat) -> asyncio.Task[bytes]:
+        key = format_key(fmt)
+        if key not in speech.conversions:
+            speech.conversions[key] = asyncio.create_task(self._convert(speech.pcm, fmt))
+        return speech.conversions[key]
+
+    async def wait_active(self, queue_id: str, seconds: float) -> bool:
+        try:
+            async with asyncio.timeout(seconds):
+                while not self.active.get(queue_id) and not self.closed:
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            return False
+        return bool(self.active.get(queue_id))
 
     async def play(self, queue_id: str, item_id: str, pcm: bytes) -> None:
         if not pcm or len(pcm) % 2:
             raise MusicAssistantError("Invalid speech PCM")
         self.cancel(queue_id)
-        speech = Speech(item_id, pcm, receivers=set(self.active.get(queue_id, ())))
-        self.pending[queue_id] = speech
+        speech = Speech(item_id, pcm)
+        self.preparing.add(speech)
         try:
+            # Conversion happens on the caller task while the music producer keeps yielding.
+            conversions = [
+                self._conversion(speech, self.formats[receiver][1])
+                for receiver in self.active.get(queue_id, ())
+                if self.formats[receiver][0] in (None, item_id)
+            ]
+            if conversions:
+                await asyncio.gather(*conversions)
+            if self.closed:
+                raise MusicAssistantError("MusicBuddy stream mixer is closed")
+            speech.receivers = {
+                receiver
+                for receiver in self.active.get(queue_id, ())
+                if self.formats[receiver][0] in (None, item_id)
+            }
+            self.pending[queue_id] = speech
+            self.preparing.discard(speech)
             async with asyncio.timeout(len(pcm) / 48000 + 45):
                 await speech.finished.wait()
             if not speech.consumed:
                 raise MusicAssistantError("Music stream ended before narration finished")
         finally:
+            self.preparing.discard(speech)
+            for task in speech.conversions.values():
+                task.cancel()
             if self.pending.get(queue_id) is speech:
                 del self.pending[queue_id]
 
@@ -116,7 +165,9 @@ class StreamMixer:
         state = Playback()
         receiver = id(state)
         self.active.setdefault(queue_id, set()).add(receiver)
-        if waiting := self.pending.get(queue_id):
+        self.formats[receiver] = item_id, fmt
+        waiting = self.pending.get(queue_id)
+        if waiting and item_id in (None, waiting.item_id):
             waiting.receivers.add(receiver)
         frame_size = fmt.channels * (fmt.bit_depth // 8)
         try:
@@ -130,13 +181,18 @@ class StreamMixer:
                     ):
                         if state.gain != 1.0:
                             # Finish releasing the ducking even after a toggle or cancelled clip.
-                            yield mix_chunk(chunk, b"", fmt, state)
+                            yield await asyncio.to_thread(mix_chunk, chunk, b"", fmt, state)
                         else:
                             yield chunk
                         continue
                     if state.speech is not speech:
                         try:
-                            converted = await self._convert(speech.pcm, fmt)
+                            conversion = self._conversion(speech, fmt)
+                            if not conversion.done():
+                                # New output format: keep music flowing while it prepares.
+                                yield chunk
+                                continue
+                            converted = conversion.result()
                             if not converted or len(converted) % frame_size:
                                 raise ValueError("Unaligned speech samples")
                         except MusicAssistantError, OSError, ValueError:
@@ -157,7 +213,7 @@ class StreamMixer:
                     voice = state.converted[state.offset : state.offset + len(chunk)]
                     state.offset += len(voice)
                     try:
-                        output = mix_chunk(chunk, voice, fmt, state)
+                        output = await asyncio.to_thread(mix_chunk, chunk, voice, fmt, state)
                     except ValueError:
                         self.logger.exception("MusicBuddy PCM mixing failed")
                         self.cancel(queue_id)
@@ -170,6 +226,7 @@ class StreamMixer:
                         if speech.receivers <= speech.completed:
                             speech.finished.set()
         finally:
+            self.formats.pop(receiver, None)
             receivers = self.active[queue_id]
             receivers.discard(receiver)
             if waiting := self.pending.get(queue_id):

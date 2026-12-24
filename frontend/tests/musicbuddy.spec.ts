@@ -86,7 +86,16 @@ test("shows the original view with its queue, chat, voice and device location", 
   await frame.getByRole("button", {name: "查询北京天气"}).click();
   await expect(frame.getByText("北京 晴 18°C")).toBeVisible();
   await frame.getByRole("button", {name: "使用当前位置"}).click();
-  await expect(page.getByRole("status")).toContainText("手动选择城市");
+  await expect(page).toHaveURL(/\/musicbuddy\/location\/#return=/);
+  expect(await page.evaluate(() => window.origin)).toBe("http://127.0.0.1:8896");
+  await page.getByRole("button", {name: "允许浏览器获取位置"}).click();
+  await expect(page).toHaveURL(/\/provider_page\/local-preview\/#mb-location=/);
+  await expect(frame.getByRole("button", {name: "使用当前位置"})).toBeVisible();
+  const located = page.waitForRequest((request) => request.url().endsWith("/weather"));
+  await frame.getByRole("button", {name: "使用当前位置"}).click();
+  expect((await located).postDataJSON()).toMatchObject({city: "", latitude: 39.91, longitude: 116.4});
+  expect(await frame.locator("html").evaluate(() => window.origin)).toBe("null");
+  await expect(page.getByRole("status")).toBeHidden();
   const playResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/transport"));
   await frame.getByRole("button", {name: "播放当前曲目"}).click();
   expect(await (await playResponse).json()).toMatchObject({playing: true});
@@ -104,6 +113,19 @@ test("shows the original view with its queue, chat, voice and device location", 
     await route.fulfill({response, json: state});
   });
   await expect(frame.locator("body")).toHaveCSS("--current-cover", /\/imageproxy\/next-cover/, {timeout: 9000});
+});
+
+test("location helper rejects external return addresses and reports denied permission", async ({page}) => {
+  await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("https://example.com/"));
+  await expect(page.getByRole("button", {name: "允许浏览器获取位置"})).toBeDisabled();
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.geolocation, "getCurrentPosition", {value: (_success: unknown, error: (value: {code: number}) => void) => { error({code: 1}); }});
+  });
+  await page.goto("about:blank");
+  await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("/provider_page/local-preview/"));
+  await page.getByRole("button", {name: "允许浏览器获取位置"}).click();
+  await expect(page.getByRole("status")).toContainText("浏览器未允许定位");
+  await expect(page).toHaveURL(/\/musicbuddy\/location\//);
 });
 
 const fixtureRuntime = `

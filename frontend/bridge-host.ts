@@ -34,15 +34,41 @@ async function originalDocument() {
   if (!response.ok) throw new Error("请先按插件文档安装并校验 QQ 音乐原版界面资源。");
   const html = await response.text();
   const origin = new URL(response.url).origin;
+  const authorized = returnedLocation() ? '<meta name="mb-location-approved" content="1">' : "";
   return html.replace("__COVERS__", origin)
-    .replace("<head>", '<head><meta name="ma-origin" content="' + origin + '">');
+    .replace("<head>", '<head>' + authorized + '<meta name="ma-origin" content="' + origin + '">');
+}
+
+function returnedLocation(): Coordinates | undefined {
+  const raw = new URLSearchParams(window.location.hash.slice(1)).get("mb-location");
+  if (!raw) return undefined;
+  const parts = raw.split(",").map(Number);
+  const [latitude, longitude] = parts;
+  if (parts.length !== 2 || latitude === undefined || longitude === undefined ||
+      !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+      Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return undefined;
+  return {latitude, longitude};
 }
 
 function deviceLocation(): Promise<Coordinates> {
   return new Promise((resolve, reject) => {
     const fallback = () => { reject(new Error("无法获取设备位置，请在原版天气面板手动选择城市。")); };
-    if (!("geolocation" in navigator) || !window.isSecureContext || window.origin === "null") {
-      fallback();
+    const saved = returnedLocation();
+    if (saved) { resolve(saved); return; }
+    if (!("geolocation" in navigator) || !window.isSecureContext) {
+      reject(new Error("浏览器定位需要 HTTPS。也可以在原版天气面板手动选择城市。"));
+      return;
+    }
+    if (window.origin === "null") {
+      // MA deliberately sandboxes provider pages. Only the permission helper runs outside it;
+      // the original QQ frame stays isolated and never receives the provider session URL.
+      if (window.parent !== window) {
+        reject(new Error("当前嵌入页不允许定位，请在新标签页打开音乐搭子后重试。"));
+        return;
+      }
+      const target = new URL("/musicbuddy/location/", window.location.href);
+      target.hash = new URLSearchParams({return: api.pageUrl("").pathname}).toString();
+      window.location.assign(target.href);
       return;
     }
     navigator.geolocation.getCurrentPosition(({coords}) => {

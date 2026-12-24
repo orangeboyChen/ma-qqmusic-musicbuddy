@@ -162,7 +162,7 @@ async def test_chat_restores_history_and_replaces_next_in_order(rig, monkeypatch
             target, media = rig.queues.play_media.await_args.args
             assert target == "speaker" and [t.item_id for t in media] == expected
             assert rig.queues.play_media.await_args.kwargs == {
-                "option": QueueOption.REPLACE_NEXT,
+                "option": QueueOption.REPLACE,
                 "shuffle": False,
             }
         assert buddy.chat.await_args.args[0] == "original-session"
@@ -230,6 +230,7 @@ async def test_background_voice_mixes_pcm_and_preserves_track(
     buddy = SimpleNamespace(
         song_text=AsyncMock(return_value="Intro"),
         narration=AsyncMock(return_value=Narration("Intro", ("https://media.qq.com/1",), 200)),
+        continue_program=AsyncMock(return_value=Program("session", (), "")),
     )
     monkeypatch.setattr(rig.module, "build_client", lambda account: buddy)
     mass.webserver = SimpleNamespace(
@@ -250,6 +251,7 @@ async def test_background_voice_mixes_pcm_and_preserves_track(
 
     provider._mixer = SimpleNamespace(
         active={} if reopen else {"speaker": {1}},
+        wait_active=AsyncMock(side_effect=lambda *_: bool(provider._mixer.active.get("speaker"))),
         play=AsyncMock(side_effect=mix_voice),
         close=Mock(),
     )

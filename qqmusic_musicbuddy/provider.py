@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -53,6 +54,9 @@ CONF_TIMBRE = "timbre"
 CONF_NARRATION_HOSTS = "narration_hosts"
 # QQ Music for Mac 11.12.0 encodes cv as major * 10000 + minor * 100 + patch.
 MAC_CHAT_COMM = {"ct": 6, "cv": 111200, "platform": "wk_v17"}
+# Mac QMRadioManager allows continuation when count - playIndex <= 4.
+REFILL_REMAINING = 4
+REFILL_RETRY_SECONDS = 60
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
 DEFAULT_VOICES = {
     "timbre_luming": "鹿鸣",
@@ -143,6 +147,12 @@ def _allowed_voice_url(url: str, hosts: tuple[str, ...]) -> bool:
         return False
 
 
+async def _json_response(data: Any, *, status: int = 200) -> web.Response:
+    # A large queue/history must not spend the audio loop's time serializing JSON.
+    body = await asyncio.to_thread(lambda: json.dumps(data).encode("utf-8"))
+    return web.Response(body=body, content_type="application/json", status=status)
+
+
 class MusicBuddyProvider(PluginProvider):
     """Use the QQ MusicBuddy service and MA's existing player queues."""
 
@@ -163,21 +173,29 @@ class MusicBuddyProvider(PluginProvider):
         self._timbres: dict[str, list[dict[str, str]]] = {}
         self._text_retry: dict[str, float] = {}
         self._descriptions: dict[str, tuple[str, str]] = {}
+        self._location_routes: list[str] = []
         self._unsubscribe: Callable[[], None] | None = None
         self._speaking: dict[str, asyncio.Task[None]] = {}
         self._text_tasks: set[asyncio.Task[None]] = set()
         self._playing: dict[str, tuple[str, str] | None] = {}
         self._last_spoken: dict[str, tuple[str, str]] = {}
         self._speech_retry: dict[str, float] = {}
+        self._refilling: dict[str, asyncio.Task[None]] = {}
+        self._refill_retry: dict[str, float] = {}
+        self._closing = False
         self._mix_starting: set[str] = set()
         self._mixer: StreamMixer | None = None
         self._row_ids: dict[str, int] = {}
         self._row_sequence = 0
-        self._view: str | None = None
+        self._view: bytes | None = None
         self._view_lock = asyncio.Lock()
 
     async def loaded_in_mass(self) -> None:
         """Subscribe once MA has made the instance available."""
+        for suffix in ("", "location.js"):
+            path = "/musicbuddy/location/" + suffix
+            self.mass.webserver.register_dynamic_route(path, self._location_page, method="GET")
+            self._location_routes.append(path)
         self._mixer = StreamMixer(self.mass.streams, self.logger)
         self._mixer.install()
         self._unsubscribe = self.mass.subscribe(
@@ -189,22 +207,50 @@ class MusicBuddyProvider(PluginProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         """Stop background work and forget the local UI on unload."""
+        self._closing = True
+        for path in self._location_routes:
+            self.mass.webserver.unregister_dynamic_route(path, method="GET")
+        self._location_routes.clear()
         if self._mixer:
             self._mixer.close()
             self._mixer = None
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
-        tasks = (*self._speaking.values(), *self._text_tasks)
+        tasks = (*self._speaking.values(), *self._text_tasks, *self._refilling.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._speaking.clear()
+        self._refilling.clear()
         self._view = None
         self._text_tasks.clear()
         if is_removed:
             self.mass.config.remove(self._settings_key)
         await super().unload(is_removed)
+
+    async def _location_page(self, request: web.Request) -> web.Response:
+        """Serve only the local permission helper, never a QQ document or MA credentials."""
+        if not self.config.get_value(CONF_CONSOLE, True):
+            raise web.HTTPForbidden
+        script = request.path.endswith("/location.js")
+        content = await asyncio.to_thread(
+            (WEB_DIR / ("location.js" if script else "location.html")).read_text, encoding="utf-8"
+        )
+        return web.Response(
+            text=content,
+            content_type="application/javascript" if script else "text/html",
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                ),
+                "Permissions-Policy": "geolocation=(self)",
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """MA also resolves these entries before handle_async_init."""
@@ -408,6 +454,38 @@ class MusicBuddyProvider(PluginProvider):
         }
 
     async def handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
+        """Identify slow plugin requests without logging session addresses or payloads."""
+        started = perf_counter()
+        try:
+            return await self._handle_page_request(request, path)
+        finally:
+            elapsed = perf_counter() - started
+            if elapsed >= 0.1:
+                operation = (
+                    path
+                    if path
+                    in {
+                        *PAGE_ASSETS,
+                        "frame",
+                        "state",
+                        "chat",
+                        "history",
+                        "weather",
+                        "transport",
+                        "timbres",
+                        "voice",
+                        "companion",
+                        "enabled",
+                        "reset",
+                        "hints",
+                    }
+                    else "unknown"
+                )
+                self.logger.debug(
+                    "MusicBuddy page %s completed in %.3fs", operation or "root", elapsed
+                )
+
+    async def _handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
         """Dispatch the authenticated MA provider page requests."""
         if (user := get_current_user()) is None:
             raise web.HTTPUnauthorized
@@ -417,7 +495,7 @@ class MusicBuddyProvider(PluginProvider):
             message = "网页控制台已关闭。可在 MA 的音乐搭子插件设置中开启。"
             if path in {"", "original"}:
                 raise web.HTTPForbidden(text=message)
-            return web.json_response({"error": message}, status=403)
+            return await _json_response({"error": message}, status=403)
         if request.method == "GET" and path in PAGE_ASSETS:
             filename, mime = PAGE_ASSETS[path]
             content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
@@ -428,12 +506,12 @@ class MusicBuddyProvider(PluginProvider):
 
                 try:
                     self._view = self._view or await asyncio.to_thread(
-                        render_frame, Path(self.mass.storage_path)
+                        lambda: render_frame(Path(self.mass.storage_path)).encode("utf-8")
                     )
                 except (OSError, ValueError) as err:
                     raise web.HTTPServiceUnavailable(text="Original view unavailable") from err
             return web.Response(
-                text=self._view,
+                body=self._view,
                 content_type="text/plain",
                 headers={"X-Content-Type-Options": "nosniff"},
             )
@@ -447,7 +525,7 @@ class MusicBuddyProvider(PluginProvider):
                 if task:
                     self._text_tasks.add(task)
                     task.add_done_callback(self._text_tasks.discard)
-            return web.json_response(self._page_state(user))
+            return await _json_response(self._page_state(user))
         if request.method != "POST" or path not in {
             "chat",
             "timbres",
@@ -474,16 +552,16 @@ class MusicBuddyProvider(PluginProvider):
 
         if path == "enabled":
             try:
-                return web.json_response({"enabled": self._toggle(user, data)})
+                return await _json_response({"enabled": self._toggle(user, data)})
             except MusicBuddyError as err:
-                return web.json_response({"error": str(err)}, status=400)
+                return await _json_response({"error": str(err)}, status=400)
 
         if path == "timbres":
             account = self._account(user, data.get("account_id"))
             voices = await build_client(account).timbres()
             if voices:
                 self._timbres[account.instance_id] = voices
-            return web.json_response(voices)
+            return await _json_response(voices)
 
         if path == "voice":
             voice = data.get("voice")
@@ -491,22 +569,22 @@ class MusicBuddyProvider(PluginProvider):
                 voice is not None
                 and (not isinstance(voice, str) or not self._valid_voice(voice, user))
             ):
-                return web.json_response(
+                return await _json_response(
                     {"error": "Select an available MusicBuddy voice."}, status=400
                 )
             self._set_voice(user, voice)
             self._mirror(user, CONF_VOICE, voice is not None)
             if voice:
                 self._mirror(user, CONF_TIMBRE, voice)
-            return web.json_response({"voice": voice})
+            return await _json_response({"voice": voice})
 
         if path == "weather":
             try:
                 account = self._account(user, data.get("account_id"))
                 weather = await self._weather(account, data)
-                return web.json_response(weather)
+                return await _json_response(weather)
             except MusicBuddyError as err:
-                return web.json_response({"error": str(err)}, status=400)
+                return await _json_response({"error": str(err)}, status=400)
 
         if path == "companion":
             operation, cursor = data.get("operation"), data.get("cursor", "")
@@ -515,16 +593,16 @@ class MusicBuddyProvider(PluginProvider):
             try:
                 account = self._account(user, data.get("account_id"))
                 response = await build_client(account).companion(operation, cursor)
-                return web.json_response(response)
+                return await _json_response(response)
             except MusicBuddyError as err:
-                return web.json_response({"error": str(err)}, status=400)
+                return await _json_response({"error": str(err)}, status=400)
 
         if path == "transport":
             try:
                 await self._transport(data, user)
-                return web.json_response(self._player_snapshot())
+                return await _json_response(self._player_snapshot())
             except (MusicBuddyError, MusicAssistantError) as err:
-                return web.json_response({"error": str(err)}, status=400)
+                return await _json_response({"error": str(err)}, status=400)
 
         conversation = self._conversations.setdefault(user.user_id, Conversation())
         if path == "history":
@@ -532,21 +610,21 @@ class MusicBuddyProvider(PluginProvider):
                 account = self._account(user, data.get("account_id"))
                 session = self._last_session(user, account)
                 if not session:
-                    return web.json_response([])
+                    return await _json_response([])
                 messages = await build_client(account).history(session)
-                return web.json_response(messages)
+                return await _json_response(messages)
             except MusicBuddyError:
-                return web.json_response([])
+                return await _json_response([])
         if path == "hints":
             program = conversation.program
             if not program or not conversation.turn or data.get("turn") != conversation.turn:
-                return web.json_response([])
+                return await _json_response([])
             try:
                 account = self._account(user, conversation.account_id)
                 hints = await build_client(account).hints(program)
             except MusicBuddyError:
                 hints = []
-            return web.json_response(hints)
+            return await _json_response(hints)
         async with conversation.lock:
             try:
                 if path == "reset":
@@ -555,12 +633,12 @@ class MusicBuddyProvider(PluginProvider):
                     conversation.account_id = None
                     conversation.program = None
                     conversation.turn = None
-                    return web.json_response({})
+                    return await _json_response({})
                 if path == "chat":
-                    return web.json_response(await self._chat(user, conversation, data))
+                    return await _json_response(await self._chat(user, conversation, data))
                 raise web.HTTPNotFound
             except (MusicBuddyError, MusicAssistantError) as err:
-                return web.json_response({"error": str(err)}, status=400)
+                return await _json_response({"error": str(err)}, status=400)
 
     async def _weather(self, account: QQMusicProvider, data: dict[str, Any]) -> dict[str, str]:
         city = data.get("city")
@@ -597,14 +675,18 @@ class MusicBuddyProvider(PluginProvider):
         result = await account._run_with_session(
             account._qq_song.query_song([SongQueryInfo(id=song_id) for song_id in ids])
         )
-        found = {item.id: item for item in result.tracks if item.mid}
-        tracks = []
-        for song_id in ids:
-            if song_id in found:
-                track = account._parse_track(found[song_id].model_dump())
-                if track.available:
-                    tracks.append((song_id, track))
-        return tracks
+
+        def parse() -> list[tuple[int, Any]]:
+            found = {item.id: item for item in result.tracks if item.mid}
+            tracks = []
+            for song_id in ids:
+                if song_id in found:
+                    track = account._parse_track(found[song_id].model_dump())
+                    if track.available:
+                        tracks.append((song_id, track))
+            return tracks
+
+        return await asyncio.to_thread(parse)
 
     async def _select_song(self, user: User, queue: PlayerQueue, data: dict[str, Any]) -> None:
         """Handle an explicit song selection from the chat or diary, even on an empty queue."""
@@ -711,6 +793,8 @@ class MusicBuddyProvider(PluginProvider):
         if not self._enabled(user):
             raise MusicBuddyError("请先打开右上角的音乐搭子。")
         selected = self._active_queue()
+        if selected:
+            self._cancel_refill(selected.queue_id)
         session = prior.session_id if prior else self._last_session(user, account)
         program = await build_client(account).chat(
             None if data.get("new_session") is True else session,
@@ -735,7 +819,9 @@ class MusicBuddyProvider(PluginProvider):
 
         if selected and self._enabled(user) and self._same_queue(selected):
             self._stations[selected.queue_id].update(
-                session=program.session_id, account=account.instance_id
+                session=program.session_id,
+                account=account.instance_id,
+                scene=scene if scene in {"work", "relax", "sleep", "exercise", "travel"} else "",
             )
             self.mass.config.set(f"{self._settings_key}/stations", self._stations)
         if data.get("sync_queue") is True and program.songs:
@@ -747,7 +833,7 @@ class MusicBuddyProvider(PluginProvider):
                 or not self._enabled(user)
             ):
                 result["queue_error"] = "播放器或音乐搭子开关已更改。推荐未入队。"
-            elif not (intent in {"plan_today", "welcomeback"} and queue.items):
+            else:
                 try:
                     await self._sync(queue, user, account, program)
                     result["queue"] = self._player_snapshot()
@@ -773,7 +859,7 @@ class MusicBuddyProvider(PluginProvider):
     async def _sync(
         self, queue: PlayerQueue, user: User, account: QQMusicProvider, program: Program
     ) -> None:
-        """Replace pending metadata, leaving the playing and buffered items with MA."""
+        """Start the exact new recommended playlist, in its returned order."""
         async with asyncio.timeout(8):
             resolved = await self._tracks(account, [song.id for song in program.songs])
             tracks = [track for _, track in resolved]
@@ -781,7 +867,7 @@ class MusicBuddyProvider(PluginProvider):
             if not tracks or not self._same_queue(queue) or not self._enabled(user):
                 raise MusicBuddyError("Recommendations or player no longer available")
             await self.mass.player_queues.play_media(
-                queue.queue_id, tracks, option=QueueOption.REPLACE_NEXT, shuffle=False
+                queue.queue_id, tracks, option=QueueOption.REPLACE, shuffle=False
             )
         station = self._stations[queue.queue_id]
         if station["user"] != user.user_id or station["account"] != account.instance_id:
@@ -825,6 +911,7 @@ class MusicBuddyProvider(PluginProvider):
         account = self._account(user, data.get("account_id"))
         key = queue.queue_id
         prior = self._stations.get(key, {})
+        self._cancel_refill(key)
         session = self._last_session(user, account)
         same = prior.get("user") == user.user_id and prior.get("account") == account.instance_id
         self._stations[key] = {
@@ -861,6 +948,7 @@ class MusicBuddyProvider(PluginProvider):
         station = self._stations.get(queue_id)
         if not station or not (queue := controller.get(queue_id)):
             return
+        self._consider_refill(queue, station)
         item = queue.current_item
         voice = self._voice(station)
         # Reopening a pre-existing stream can momentarily pause the same queue.
@@ -904,6 +992,128 @@ class MusicBuddyProvider(PluginProvider):
             self._speak(queue_id, station, item, voice)
         )
 
+    def _cancel_refill(self, queue_id: str) -> None:
+        if task := self._refilling.pop(queue_id, None):
+            task.cancel()
+        self._refill_retry.pop(queue_id, None)
+
+    def _needs_refill(self, queue: PlayerQueue, station: dict[str, Any]) -> bool:
+        return bool(
+            not self._closing
+            and station.get("enabled")
+            and station.get("session")
+            and queue.available
+            and queue.state == PlaybackState.PLAYING
+            and queue.current_item
+            and queue.current_index is not None
+            and 0 < queue.items - queue.current_index <= REFILL_REMAINING
+            and self._target(station, queue.current_item)
+        )
+
+    def _consider_refill(self, queue: PlayerQueue, station: dict[str, Any]) -> None:
+        """Refill on playback events, independently of the page and voice setting."""
+        queue_id = queue.queue_id
+        if not self._needs_refill(queue, station):
+            if (
+                not station.get("enabled")
+                or queue.state != PlaybackState.PLAYING
+                or not queue.available
+            ):
+                if task := self._refilling.pop(queue_id, None):
+                    task.cancel()
+            return
+        task = self._refilling.get(queue_id)
+        if (task and not task.done()) or self._refill_retry.get(queue_id, 0) > monotonic():
+            return
+        self._refill_retry[queue_id] = monotonic() + REFILL_RETRY_SECONDS
+        task = self.mass.create_task(self._refill(queue_id, station))
+        if task:
+            self._refilling[queue_id] = task
+
+    async def _refill(self, queue_id: str, station: dict[str, Any]) -> None:
+        session = station["session"]
+        controller = self.mass.player_queues
+
+        def current() -> PlayerQueue | None:
+            queue = controller.get(queue_id)
+            if (
+                self._stations.get(queue_id) is station
+                and station.get("session") == session
+                and queue
+                and self._needs_refill(queue, station)
+            ):
+                return queue
+            return None
+
+        try:
+            user = await self.mass.webserver.auth.get_user(station["user"])
+            if not self._can_control(user, queue_id) or not (queue := current()):
+                return
+            with user_auth_context(user):
+                account = self._account(user, station["account"])
+                target = queue.current_item
+                client, song_id = await self._context(station, target)
+                track = target.media_item
+                context = {
+                    "current_track": {
+                        "song_id": song_id,
+                        "song_name": target.name,
+                        "album_name": getattr(getattr(track, "album", None), "name", ""),
+                        "singer_name": ", ".join(a.name for a in getattr(track, "artists", ())),
+                    }
+                }
+                if station.get("scene"):
+                    context["scene_mode"] = station["scene"]
+                async with asyncio.timeout(45):
+                    program = await client.continue_program(session, song_id, context=context)
+                    resolved = (
+                        await self._tracks(account, [song.id for song in program.songs])
+                        if program.songs
+                        else []
+                    )
+                if not (queue := current()) or not self._can_control(user, queue_id):
+                    return
+                existing = {
+                    self._target(station, item)
+                    for item in controller.items(queue_id, limit=queue.items)
+                }
+                additions = []
+                ids = {}
+                for numeric_id, track in resolved:
+                    if track.item_id not in existing:
+                        additions.append(track)
+                        ids[track.item_id] = numeric_id
+                        existing.add(track.item_id)
+                if not additions:
+                    self.logger.info(
+                        "MusicBuddy continuation returned no new playable songs; will retry"
+                    )
+                    return
+                # Store IDs before MA emits the queue event, so narration can resolve them.
+                old_songs = station["songs"]
+                station["songs"] = {**old_songs, **ids}
+                try:
+                    await controller.play_media(
+                        queue_id, additions, option=QueueOption.ADD, shuffle=False
+                    )
+                except BaseException:
+                    station["songs"] = old_songs
+                    raise
+                station["session"] = program.session_id
+                self._sessions.setdefault(user.user_id, {})[account.instance_id] = (
+                    program.session_id
+                )
+                self.mass.config.set(f"{self._settings_key}/sessions", self._sessions)
+                self.mass.config.set(f"{self._settings_key}/stations", self._stations)
+                self.logger.info("MusicBuddy appended %d recommended songs", len(additions))
+        except (ClientError, MusicAssistantError, MusicBuddyError, TimeoutError, OSError) as err:
+            self.logger.warning(
+                "MusicBuddy continuation failed (%s); will retry", type(err).__name__
+            )
+        finally:
+            if self._refilling.get(queue_id) is asyncio.current_task():
+                self._refilling.pop(queue_id, None)
+
     async def _speak(
         self, queue_id: str, station: dict[str, Any], target: QueueItem, voice: str
     ) -> None:
@@ -940,7 +1150,7 @@ class MusicBuddyProvider(PluginProvider):
                 raise MusicBuddyError("MusicBuddy stream mixer is not loaded")
             # A stream opened before the plugin was installed has no tap. Reopen the
             # same queue item at its current time to attach it without replacing metadata.
-            if not self._mixer.active.get(queue_id):
+            if not await self._mixer.wait_active(queue_id, 3):
                 self._mix_starting.add(queue_id)
                 try:
                     with user_auth_context(user):

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QQ音乐 · 音乐搭子定位授权</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { max-width: 32rem; margin: 15vh auto; padding: 24px; line-height: 1.7; }
+    button { font: inherit; padding: 10px 20px; cursor: pointer; }
+    a { display: inline-block; margin-left: 16px; }
+  </style>
+  <script type="module" src="location.js"></script>
+</head>
+<body>
+  <h1>使用当前位置</h1>
+  <p>点击后由浏览器申请定位权限。位置保留两位小数，用于查询所在城市和天气，随后返回音乐搭子。</p>
+  <button type="button">允许浏览器获取位置</button><a href="/">返回</a>
+  <p role="status" aria-live="polite"></p>
+</body>
+</html>

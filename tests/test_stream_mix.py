@@ -13,6 +13,12 @@ from music_assistant_models.media_items import AudioFormat
 from qqmusic_musicbuddy.stream_mix import Playback, StreamMixer, _pack, _samples, mix_chunk
 
 
+async def wait_pending(mixer):
+    async with asyncio.timeout(2):
+        while not mixer.pending:
+            await asyncio.sleep(0.001)
+
+
 @pytest.mark.parametrize(
     "kind,bits",
     [
@@ -72,7 +78,7 @@ async def test_stream_mixes_once_in_place_and_restores_original_bytes():
     stream = mixer.mix("queue", "song", fmt, music_source())
     assert await anext(stream) == music
     play = asyncio.create_task(mixer.play("queue", "song", bytes(100)))
-    await asyncio.sleep(0)
+    await wait_pending(mixer)
     mixed = await anext(stream)
     assert mixed != music and len(mixed) == len(music)
     # Advance the generator so it confirms the clip was consumed.
@@ -99,7 +105,7 @@ async def test_two_consumers_receive_the_same_clip():
     for stream in streams:
         assert await anext(stream) == music
     play = asyncio.create_task(mixer.play("queue", "song", bytes(100)))
-    await asyncio.sleep(0)
+    await wait_pending(mixer)
     first = await anext(streams[0])
     await anext(streams[0])
     assert not play.done()
@@ -165,3 +171,36 @@ async def test_wraps_each_pcm_entry_point_and_restores_on_unload():
         assert [x async for x in audio] == [bytes(400)]
     mixer.close()
     assert vars(streams) == originals
+
+
+async def test_slow_speech_conversion_never_stalls_the_music_producer():
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=1000, channels=1)
+    music = _pack(np.full(400, 0.4), fmt)
+    started, ready = asyncio.Event(), asyncio.Event()
+    mixer = StreamMixer(None, Mock())
+
+    async def slow_conversion(*_):
+        started.set()
+        await ready.wait()
+        return _pack(np.full(100, 0.2), fmt)
+
+    mixer._convert = slow_conversion
+
+    async def source():
+        for _ in range(8):
+            yield music
+
+    stream = mixer.mix("queue", "song", fmt, source())
+    assert await anext(stream) == music
+    speech = asyncio.create_task(mixer.play("queue", "song", bytes(100)))
+    await started.wait()
+    # FFmpeg has not returned, but music is still delivered without waiting for it.
+    assert await asyncio.wait_for(anext(stream), 0.1) == music
+    assert not mixer.pending
+    ready.set()
+    await wait_pending(mixer)
+    assert await anext(stream) != music
+    await anext(stream)
+    await speech
+    await stream.aclose()
+    assert not mixer.preparing and not mixer.formats

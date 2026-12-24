@@ -165,6 +165,10 @@ def make_rig(monkeypatch):
             get=settings.get, set=settings.__setitem__, remove=lambda k: settings.pop(k, None)
         ),
         subscribe=lambda *_: lambda: None,
+        webserver=SimpleNamespace(
+            register_dynamic_route=lambda *_, **__: None,
+            unregister_dynamic_route=lambda *_, **__: None,
+        ),
         players=SimpleNamespace(get_player=lambda _: None),
         player_queues=queues,
         streams=SimpleNamespace(

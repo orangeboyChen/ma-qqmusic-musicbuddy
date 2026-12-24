@@ -54,6 +54,13 @@ async def test_community_provider_boot(tmp_path):
         await buddy.handle_async_init()
         try:
             await buddy.loaded_in_mass()
+            helper_response = await buddy._location_page(
+                make_mocked_request("GET", "/musicbuddy/location/")
+            )
+            assert helper_response.status == 200
+            assert helper_response.headers["Permissions-Policy"] == "geolocation=(self)"
+            assert "sandbox" not in helper_response.headers["Content-Security-Policy"]
+            assert "frame-ancestors 'none'" in helper_response.headers["Content-Security-Policy"]
             # Real users reach both endpoints after startup, when at least one queue exists.
             auth = importlib.import_module(
                 "music_assistant.controllers.webserver.helpers.auth_middleware"
@@ -99,7 +106,9 @@ async def test_community_provider_boot(tmp_path):
                     speaking = asyncio.create_task(
                         buddy._mixer.play("speaker", "song", bytes(4800))
                     )
-                    await asyncio.sleep(0)
+                    async with asyncio.timeout(10):
+                        while not buddy._mixer.pending:
+                            await asyncio.sleep(0.01)
                     output = await anext(stream)
                     assert len(output) == len(music)
                     values = _samples(output, fmt)
