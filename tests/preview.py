@@ -81,7 +81,7 @@ def preview(monkeypatch):
     app = web.Application(middlewares=[policy])
     app.on_startup.append(start)
     app.router.add_get("/", home)
-    app.router.add_get(rig.module.ORIGINAL_PAGE_PATH, rig.module.serve_original_page)
+    app.router.add_get("/qqmusic-musicbuddy/{asset}", rig.module.serve_original_page)
     app.router.add_route("*", PAGE + "{tail:.*}", page)
     return app
 

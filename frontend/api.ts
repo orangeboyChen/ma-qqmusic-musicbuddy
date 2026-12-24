@@ -6,6 +6,7 @@ const pageState = z.object({
   accounts: z.array(option),
   voices: z.array(option),
   players: z.array(option),
+  selected_voice: z.nullable(z.string()),
 });
 
 const song = z.object({id: z.int(), title: z.string()});
@@ -31,7 +32,7 @@ export type Option = z.output<typeof option>;
 async function request<T>(
   path: string,
   schema: z.ZodMiniType<T>,
-  body?: Record<string, string | null>,
+  body?: Record<string, string | boolean | null>,
 ): Promise<T> {
   const response = await fetch(
     `./${path}`,
@@ -61,8 +62,11 @@ export const api = {
   load() {
     return request("state", pageState);
   },
-  chat(message: string, accountId: string) {
-    return request("chat", reply, {message, account_id: accountId});
+  chat(message: string, accountId: string, newSession = false) {
+    return request("chat", reply, {message, account_id: accountId, new_session: newSession});
+  },
+  setVoice(voice: string | null) {
+    return request("voice", z.object({voice: z.nullable(z.string())}), {voice});
   },
   reset() {
     return request("reset", emptyResult, {});

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <script type="module" src="./bridge-host.js"></script>
+  <title>QQ 音乐搭子原版 · Music Assistant</title>
+  <style>
+    body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto 1fr;
+      font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+    header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px;
+      padding: 10px 16px; border-bottom: 1px solid color-mix(in srgb, CanvasText 18%, Canvas); }
+    h1, p { margin: 0; }
+    h1 { font-size: 1rem; }
+    p, a, label, select { font-size: .875rem; }
+    a { margin-inline-start: auto; }
+    iframe { width: 100%; height: 100%; min-height: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>QQ 音乐搭子原版</h1>
+    <label id="account-field" hidden>QQ 音乐账号 <select id="account"></select></label>
+    <p id="connection" role="status">正在连接 Music Assistant…</p>
+    <a href="./">返回联调页</a>
+  </header>
+  <iframe id="original" title="QQ 音乐搭子原版" sandbox="allow-scripts allow-forms"
+    referrerpolicy="no-referrer"></iframe>
+</body>
+</html>

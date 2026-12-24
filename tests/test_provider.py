@@ -28,7 +28,7 @@ async def test_original_page_route_is_registered_and_removed_with_provider(rig):
     await rig.provider.handle_async_init()
     await rig.provider.loaded_in_mass()
     register.assert_called_once_with(
-        rig.module.ORIGINAL_PAGE_PATH, rig.module.serve_original_page, method="GET"
+        rig.module.ORIGINAL_PAGE_ROUTE, rig.module.serve_original_page, method="GET"
     )
 
     await rig.provider.unload()

@@ -38,13 +38,21 @@ if TYPE_CHECKING:
 CONF_TIMBRES = "timbres"
 CONF_NARRATION_HOSTS = "narration_hosts"
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
+DEFAULT_VOICES = {"timbre_luming": "鹿鸣", "timbre_jinyi": "晋一"}
 PAGE_ASSETS = {
     "": ("index.html", "text/html"),
     "app.js": ("app.js", "application/javascript"),
+    "original": ("connected.html", "text/html"),
+    "bridge-host.js": ("bridge-host.js", "application/javascript"),
     "style.css": ("style.css", "text/css"),
 }
 WEB_DIR = Path(__file__).with_name("web")
-ORIGINAL_PAGE_PATH = "/qqmusic-musicbuddy/original"
+ORIGINAL_PAGE_ROUTE = "/qqmusic-musicbuddy/*"
+PUBLIC_ASSETS = {
+    "/qqmusic-musicbuddy/original": ("original.html", "text/html"),
+    "/qqmusic-musicbuddy/frame": ("frame.html", "text/html"),
+    "/qqmusic-musicbuddy/bridge-frame.js": ("bridge-frame.js", "application/javascript"),
+}
 ORIGINAL_PAGE_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; frame-src https://i2.y.qq.com; style-src 'unsafe-inline'; "
@@ -54,12 +62,27 @@ ORIGINAL_PAGE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
+FRAME_HEADERS = {
+    **ORIGINAL_PAGE_HEADERS,
+    "Content-Security-Policy": (
+        "sandbox allow-scripts allow-forms; default-src 'none'; "
+        "script-src 'self' https://y.qq.com/n3/wk_v20/entry/ https://y.qq.com/lib/commercial/h5/; "
+        "style-src 'unsafe-inline' https://y.qq.com; img-src https://y.qq.com data:; "
+        "font-src https://y.qq.com; base-uri https://y.qq.com; form-action 'none'; "
+        "upgrade-insecure-requests"
+    ),
+}
 
 
-async def serve_original_page(_request: web.Request) -> web.Response:
-    """Serve a static host for the public QQ page on its own origin."""
-    content = await asyncio.to_thread((WEB_DIR / "original.html").read_text, encoding="utf-8")
-    return web.Response(text=content, content_type="text/html", headers=ORIGINAL_PAGE_HEADERS)
+async def serve_original_page(request: web.Request) -> web.Response:
+    """Serve static public shell assets; account operations live under the MA provider page."""
+    asset = PUBLIC_ASSETS.get(request.path)
+    if asset is None:
+        raise web.HTTPNotFound
+    filename, content_type = asset
+    headers = FRAME_HEADERS if filename == "frame.html" else ORIGINAL_PAGE_HEADERS
+    content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
+    return web.Response(text=content, content_type=content_type, headers=headers)
 
 
 @dataclass
@@ -149,13 +172,14 @@ class MusicBuddyProvider(PluginProvider):
     async def handle_async_init(self) -> None:
         """Initialize the transient state of the page."""
         self._conversations: dict[str, Conversation] = {}
+        self._selected_voices: dict[str, str | None] = {}
         self._clips: dict[str, Clip] = {}
         self._unregister_original_page: Callable[[], None] | None = None
 
     async def loaded_in_mass(self) -> None:
         """Register a static page without inheriting the provider page's opaque origin."""
         self._unregister_original_page = self.mass.webserver.register_dynamic_route(
-            ORIGINAL_PAGE_PATH, serve_original_page, method="GET"
+            ORIGINAL_PAGE_ROUTE, serve_original_page, method="GET"
         )
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -194,19 +218,21 @@ class MusicBuddyProvider(PluginProvider):
         ]
 
     def _voices(self) -> dict[str, str]:
-        return _timbres(str(self.config.get_value(CONF_TIMBRES) or ""))
+        return _timbres(str(self.config.get_value(CONF_TIMBRES) or "")) or DEFAULT_VOICES
 
     def _hosts(self) -> tuple[str, ...]:
         hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
         return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
 
     def _page_state(self, user: User) -> dict[str, Any]:
+        voices = self._voices()
         return {
             "accounts": [
                 {"id": account.instance_id, "name": account.name}
                 for account in self._accounts(user)
             ],
-            "voices": [{"id": timbre, "name": label} for timbre, label in self._voices().items()],
+            "voices": [{"id": timbre, "name": label} for timbre, label in voices.items()],
+            "selected_voice": self._selected_voices.get(user.user_id, next(iter(voices), None)),
             "players": [
                 {"id": queue.queue_id, "name": queue.display_name}
                 for queue in self.mass.player_queues.all_queues()
@@ -225,7 +251,7 @@ class MusicBuddyProvider(PluginProvider):
             raise web.HTTPUnauthorized
         if request.method == "GET" and path == "state":
             return web.json_response(self._page_state(user))
-        if request.method != "POST" or path not in {"chat", "queue", "reset"}:
+        if request.method != "POST" or path not in {"chat", "queue", "reset", "voice"}:
             raise web.HTTPNotFound
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType
@@ -237,6 +263,17 @@ class MusicBuddyProvider(PluginProvider):
             raise web.HTTPBadRequest(text="Invalid JSON.") from err
         if not isinstance(data, dict):
             raise web.HTTPBadRequest(text="Expected a JSON object.")
+
+        if path == "voice":
+            voice = data.get("voice")
+            if "voice" not in data or (
+                voice is not None and (not isinstance(voice, str) or voice not in self._voices())
+            ):
+                return web.json_response(
+                    {"error": "Select an available MusicBuddy voice."}, status=400
+                )
+            self._selected_voices[user.user_id] = voice
+            return web.json_response({"voice": voice})
 
         conversation = self._conversations.setdefault(user.user_id, Conversation())
         async with conversation.lock:
@@ -259,7 +296,12 @@ class MusicBuddyProvider(PluginProvider):
         if not isinstance(message, str) or not message.strip() or len(message) > 1000:
             raise MusicBuddyError("Enter a message between 1 and 1,000 characters.")
         account = self._account(user, data.get("account_id"))
-        prior = conversation.program if conversation.account_id == account.instance_id else None
+        prior = (
+            conversation.program
+            if conversation.account_id == account.instance_id
+            and data.get("new_session") is not True
+            else None
+        )
 
         program = await build_client(account).chat(
             prior.session_id if prior else None,

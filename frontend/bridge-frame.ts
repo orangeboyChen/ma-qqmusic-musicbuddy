@@ -1,0 +1,205 @@
+// Adapter for QQ's pinned public MusicBuddy webpack release.
+type Voice = {id: string; name: string};
+type VoiceState = {voices: Voice[]; selectedVoice: string | null};
+type Reply = {turn: string; reply: string};
+type FrameCommand = {action: "state"} | {action: "chat"; text: string; newSession: boolean} |
+  {action: "voice"; voice: string | null};
+type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
+type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
+type ModuleFactory = (module: unknown, exports: Record<string, unknown>, require: WebpackRequire) => void;
+type Chunk = [Array<number | string>, Record<string, ModuleFactory>, string[][]?];
+type WebpackRequire = ((id: number) => {default: unknown}) & {e: (id: number) => Promise<void>; p: string};
+type QQWindow = Window & {
+  webpackJsonp: Chunk[];
+  React: {createElement: (component: unknown) => unknown};
+  ReactDOM: {createRoot: (element: HTMLElement) => {render: (element: unknown) => void}};
+  SPD: {init: () => void; timing: Record<string, number>};
+  __renderMode__: number;
+  __ssrFirstPageData__: string;
+};
+
+const qq = window as unknown as QQWindow;
+const entry = "https://y.qq.com/n3/wk_v20/entry/";
+const react = "https://y.qq.com/lib/commercial/h5/";
+const assistant = "music.aiAssistant.AiAssistantCtrlCenter";
+const entryId = "ma-musicbuddy-bridge";
+const builtinVoices = new Set(["timbre_luming", "timbre_jinyi"]);
+const musicBuddyChunks = [0, 1, 2, 3, 4, 5, 6, 7, 24];
+
+function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
+  const items = new Map<string, string>();
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => { items.set(key, value); },
+    removeItem: (key) => { items.delete(key); },
+    clear: () => { items.clear(); },
+    key: (index) => [...items.keys()][index] ?? null,
+    get length() { return items.size; },
+  };
+}
+
+function connect(): Promise<MessagePort> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      window.removeEventListener("message", receive);
+      reject(new Error("请从 Music Assistant 的插件页打开原版界面。"));
+    }, 5000);
+    function receive(event: MessageEvent<unknown>) {
+      const port = event.ports[0];
+      if (event.source !== window.parent || event.origin !== "null" ||
+          event.data !== "musicbuddy:connect" || !port) return;
+      window.clearTimeout(timer);
+      window.removeEventListener("message", receive);
+      resolve(port);
+    }
+    window.addEventListener("message", receive);
+    window.parent.postMessage("musicbuddy:ready", "*");
+  });
+}
+
+function client(port: MessagePort) {
+  type Pending = {resolve: (value: unknown) => void; reject: (error: Error) => void; timer: number};
+  type Response = {id: number; value?: unknown; error?: string};
+  const pending = new Map<number, Pending>();
+  let sequence = 0;
+  port.onmessage = ({data}: MessageEvent<Response>) => {
+    const request = pending.get(data.id);
+    if (!request) return;
+    pending.delete(data.id);
+    window.clearTimeout(request.timer);
+    if (data.error) request.reject(new Error(data.error));
+    else request.resolve(data.value);
+  };
+  return <T>(command: FrameCommand) => new Promise<T>((resolve, reject) => {
+    const id = ++sequence;
+    const timer = window.setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Music Assistant 等待响应超时。"));
+    }, 40000);
+    pending.set(id, {resolve: (value) => { resolve(value as T); }, reject, timer});
+    port.postMessage({...command, id});
+  });
+}
+
+function loadScript(url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.async = false;
+    script.onload = () => { resolve(); };
+    script.onerror = () => { reject(new Error("无法加载 QQ 音乐原版资源。")); };
+    document.head.append(script);
+  });
+}
+
+function adapters(send: ReturnType<typeof client>, state: VoiceState) {
+  async function service({module, method, param = {}}: ServiceCall) {
+    if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
+      try {
+        const result = await send<Reply>({
+          action: "chat", text: param.userMsgText, newSession: !param.sessionID,
+        });
+        return {
+          code: 0,
+          data: {
+            retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
+            respMsg: {text: result.reply, msgId: result.turn, chunkIdx: 0, isLastChunk: 1},
+          },
+        };
+      } catch (error) {
+        return {code: -1, msg: error instanceof Error ? error.message : "音乐搭子暂时没有回应。"};
+      }
+    }
+    if (module === assistant && method === "GetHint") return {code: 0, data: {retCode: 0, hints: []}};
+    if (module === "music.modio.ModioTTS" && method === "GetTimbreList") {
+      const defaults = state.voices.length === builtinVoices.size && state.voices.every(({id}) => builtinVoices.has(id));
+      const timbres = defaults ? [] : state.voices.map((voice) => ({...voice, description: "", image_url: ""}));
+      return {code: 0, data: {timbres}};
+    }
+    if (module === "tme_di.abtest.MusicABTest" && method === "get_strategy" && param.businessId === 10) {
+      return {code: 0, data: {m_strategy: {AIDJvoice: {params: {voice_id: state.selectedVoice ?? ""}}}}};
+    }
+    return {code: -1, msg: "此操作尚未接入 Music Assistant。"};
+  }
+
+  class Service {
+    request(input: ServiceCall | ServiceCall[]) {
+      return Promise.all((Array.isArray(input) ? input : [input]).map(service));
+    }
+  }
+
+  function native({cmd, params, callback}: NativeCall) {
+    if (cmd !== "AIRadioUpdate" || !params) return;
+    if (params.cmd === 3) {
+      queueMicrotask(() => callback?.({setting: {guest_voice_enabled: state.selectedVoice ? 1 : 0}}));
+    }
+    if (params.cmd === 2 && typeof params.timbre === "string") {
+      void send<{voice: string | null}>({action: "voice", voice: params.timbre || null}).then(({voice}) => {
+        state.selectedVoice = voice;
+        callback?.({timbre: voice ?? "", setting: {guest_voice_enabled: voice ? 1 : 0}});
+      }).catch(() => callback?.({timbre: state.selectedVoice ?? ""}));
+    }
+  }
+  return {Service, native};
+}
+
+async function mount(root: HTMLElement) {
+  const send = client(await connect());
+  const bridge = adapters(send, await send<VoiceState>({action: "state"}));
+
+  // QQ's browser helpers expect storage. The sandbox only gets temporary, empty stores.
+  for (const name of ["localStorage", "sessionStorage"]) {
+    Object.defineProperty(window, name, {value: isolatedStorage()});
+  }
+  Object.defineProperty(document, "cookie", {get: () => "", set() { /* This frame has no cookies. */ }});
+  Object.defineProperty(navigator, "serviceWorker", {value: undefined});
+  qq.SPD = {init() { /* The frame does not use upstream analytics. */ }, timing: {}};
+  qq.__renderMode__ = 1;
+  qq.__ssrFirstPageData__ = "{}";
+  const base = document.createElement("base");
+  base.href = "https://y.qq.com/";
+  document.head.append(base);
+
+  await Promise.all([
+    `${react}react-18.2.0.min.js`, `${react}react-dom-18.2.0.min.js`,
+    `${entry}runtime.d6111369e38e3617f3fc.bundle.js`,
+  ].map(loadScript));
+  const registry = qq.webpackJsonp;
+  const push = registry.push;
+  registry.push = (chunk: Chunk) => {
+    const [ids, modules, startup] = chunk;
+    if (Object.hasOwn(modules, 496)) {
+      modules[496] = (_module, exports) => {
+        exports.a = bridge.Service;
+        exports.b = () => new bridge.Service();
+      };
+    }
+    if (Object.hasOwn(modules, 572)) {
+      modules[572] = (_module, exports) => { exports.a = bridge.native; };
+    }
+    // Register QQ's modules without launching the unrelated WebView routes.
+    return push.call(registry, [ids, modules, ids.includes(entryId) ? startup : undefined]);
+  };
+  await Promise.all([
+    "react-vendor.chunk.8d383bf0d.js", "tencent-sdk.chunk.d976d0dad.js",
+    "vendors.chunk.1a357edf8.js", "index.chunk.20f4a4525.js",
+  ].map((name) => loadScript(entry + name)));
+
+  await new Promise<void>((resolve, reject) => {
+    registry.push([[entryId], {[entryId]: (_module, _exports, require) => {
+      require.p = entry + "/";
+      Promise.all(musicBuddyChunks.map((id) => require.e(id))).then(() => {
+        const component = require(623).default;
+        qq.ReactDOM.createRoot(root).render(qq.React.createElement(component));
+        resolve();
+      }).catch(reject);
+    }}, [[entryId]]]);
+  });
+}
+
+const root = document.getElementById("js_app");
+if (root) {
+  void mount(root).catch((error: unknown) => {
+    root.textContent = error instanceof Error ? error.message : "无法加载 QQ 音乐原版界面。";
+  });
+}

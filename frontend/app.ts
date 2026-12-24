@@ -137,7 +137,7 @@ async function load() {
     addOptions(account, data.accounts);
     element("account-field", HTMLDivElement).hidden = data.accounts.length < 2;
     addOptions(voice, [{id: "", name: "关闭语音播报"}, ...data.voices]);
-    if (data.voices.length) voice.selectedIndex = 1;
+    voice.value = data.selected_voice ?? "";
     element("voice-hint", HTMLParagraphElement).hidden = data.voices.length > 0;
     addOptions(player, data.players);
     status.textContent = data.accounts.length ? "" : "先在 Music Assistant 中连接 QQ Music 音乐源。";

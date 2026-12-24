@@ -1,21 +1,68 @@
 import {expect, test} from "@playwright/test";
 
-test("opens the official frame on its own origin from the sandboxed provider page", async ({page}) => {
-  const official = "https://i2.y.qq.com/n3/wk_v20/entry/index/ai_radio";
-  await page.route(official, async (route) => {
+test.beforeEach(async ({request}) => {
+  expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
+});
+
+test("bridges a fixture QQ component to the authenticated chat and voice routes", async ({page}) => {
+  await page.route("https://y.qq.com/**", async (route) => {
+    const file = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (file?.endsWith(".css")) {
+      await route.fulfill({contentType: "text/css", body: ""});
+      return;
+    }
+    let body = "";
+    if (file?.startsWith("runtime.")) body = fixtureRuntime;
     await route.fulfill({
-      contentType: "text/html; charset=utf-8",
-      body: `<p>等待加载</p><script>localStorage.setItem("fixture", "ready");
-        document.querySelector("p").textContent = "原版页面已加载";</script>`,
+      contentType: "application/javascript",
+      body,
     });
   });
   await page.goto("/");
   await page.getByRole("link", {name: "打开 QQ 音乐原版"}).click();
-  await expect(page).toHaveURL(/\/qqmusic-musicbuddy\/original$/);
-  const frame = page.locator("iframe[title='QQ 音乐搭子原版']");
-  await expect(frame).toHaveAttribute("src", official);
-  await expect(frame.contentFrame().getByText("原版页面已加载")).toBeVisible();
+  await expect(page).toHaveURL(/\/provider_page\/local-preview\/original$/);
+  const frame = page.frameLocator("iframe[title='QQ 音乐搭子原版']");
+  const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat"));
+  await frame.getByRole("button", {name: "提交原版消息"}).click();
+  const submitted: unknown = (await chatRequest).postDataJSON();
+  expect(submitted).toMatchObject({account_id: "qq-test", message: "桥接聊天", new_session: true});
+  await expect(frame.getByText("你好。说说今天想听的歌。")).toBeVisible();
+  const voiceResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/voice"));
+  await frame.getByRole("button", {name: "选择晋一"}).click();
+  expect(await (await voiceResponse).json()).toEqual({voice: "fixture_jinyi"});
+  await expect(frame.getByText("fixture_jinyi")).toBeVisible();
 });
+
+const fixtureRuntime = `
+  const factories = {};
+  const require = (id) => {
+    const exports = {};
+    factories[id](null, exports, require);
+    return exports;
+  };
+  window.React = {createElement: (component) => component};
+  window.ReactDOM = {createRoot: (root) => ({render: (component) => component(root)})};
+  window.webpackJsonp = {push: ([, modules, run]) => {
+    Object.assign(factories, modules);
+    run?.forEach(([id]) => require(id));
+  }};
+  require.e = async (id) => {
+    if (id !== 24) return;
+    window.webpackJsonp.push([[24], {496: () => {}, 572: () => {}, 623: (_, exports) => {
+      exports.default = (root) => {
+        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><p></p><output></output>';
+        const [chat, voice] = root.querySelectorAll('button');
+        chat.onclick = async () => {
+          const service = new (require(496).a)();
+          const [reply] = await service.request({module: 'music.aiAssistant.AiAssistantCtrlCenter',
+            method: 'AiAssist', param: {userMsgText: '桥接聊天'}});
+          root.querySelector('p').textContent = reply.data.respMsg.text;
+        };
+        voice.onclick = () => require(572).a({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'fixture_jinyi'},
+          callback: (result) => { root.querySelector('output').textContent = result.timbre; }});
+      };
+    }}]);
+  };`;
 
 test("chat stays in the same session and queues recommendations with the chosen voice", async ({page}) => {
   await page.goto("/");
