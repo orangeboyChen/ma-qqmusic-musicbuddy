@@ -32,12 +32,13 @@ async def test_chat_resumes_native_session_and_parses_split_recommendations(monk
     call = AsyncMock(
         side_effect=[
             {"sessionID": "server-session", "respMsg": {"msgId": "reply"}},
-            {"respMsg": [chunk(0, "可以试试" + tag[:30])]},
+            {"retCode": 1, "respMsg": [chunk(0, "可以试试" + tag[:30])]},
             {
+                "retCode": 1,
                 "respMsg": [
                     chunk(0, "duplicate"),
                     chunk(1, tag[30:] + "。", True),
-                ]
+                ],
             },
         ]
     )
@@ -48,7 +49,9 @@ async def test_chat_resumes_native_session_and_parses_split_recommendations(monk
     module, method, params = call.await_args_list[0].args
     assert (module, method) == (ASSISTANT_MODULE, "AiAssist")
     assert params["sessionID"] == "prior-session"
-    assert params["currentSongID"] == 13
+    assert params["clientState"] == {"currentSongID": 13}
+    assert "currentSongID" not in params
+    assert params["hintPayload"] == ""
     assert params["userMsgClientKey"]
     assert call.await_args.args[2]["lastChunkIdx"] == 0
 
@@ -57,7 +60,7 @@ async def test_new_conversation_can_chat_without_recommending_any_songs():
     call = AsyncMock(
         side_effect=[
             {"sessionID": "new", "respMsg": {"msgId": "message"}},
-            {"respMsg": [chunk(1, "午安。", True)]},
+            {"retCode": 1, "respMsg": [chunk(1, "午安。", True)]},
         ]
     )
     program = await MusicBuddy(call).chat(None, "你好")
@@ -72,9 +75,9 @@ async def test_poll_cursor_only_advances_after_new_data(monkeypatch):
     call = AsyncMock(
         side_effect=[
             {"sessionID": "session", "respMsg": {"msgId": "message"}},
-            {"respMsg": []},
-            {"respMsg": [chunk(1, "First")]},
-            {"respMsg": [chunk(1, "Duplicate"), chunk(2, " second", True)]},
+            {"retCode": 0},
+            {"retCode": 1, "respMsg": [chunk(1, "First")]},
+            {"retCode": 1, "respMsg": [chunk(1, "Duplicate"), chunk(2, " second", True)]},
         ]
     )
     program = await MusicBuddy(call).chat("session", "Continue")
@@ -127,7 +130,7 @@ async def test_bad_song_marker_fails_without_using_its_contents():
     call = AsyncMock(
         side_effect=[
             {"sessionID": "session", "respMsg": {"msgId": "message"}},
-            {"respMsg": [chunk(1, '<music-content data="%%"/>', True)]},
+            {"retCode": 1, "respMsg": [chunk(1, '<music-content data="%%"/>', True)]},
         ]
     )
     with pytest.raises(MusicBuddyError, match="malformed song marker"):
@@ -139,8 +142,20 @@ async def test_poll_timeout(monkeypatch):
     call = AsyncMock(
         side_effect=[
             {"sessionID": "session", "respMsg": {"msgId": "message"}},
-            {"respMsg": []},
+            {"retCode": 0},
         ]
     )
     with pytest.raises(MusicBuddyError, match="in time"):
         await MusicBuddy(call).chat("session", "Test")
+
+
+async def test_poll_stops_for_an_unexpected_business_error():
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "session", "respMsg": {"msgId": "message"}},
+            {"retCode": -12},
+        ]
+    )
+    with pytest.raises(MusicBuddyError, match=r"poll failed \(code -12\)"):
+        await MusicBuddy(call).chat("session", "Test")
+    assert call.await_count == 2

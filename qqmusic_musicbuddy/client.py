@@ -115,8 +115,8 @@ class MusicBuddy:
                 params = {
                     "userMsgText": prompt,
                     "userMsgClientKey": str(uuid4()),
-                    "currentSongID": current_song_id,
-                    "clientState": "{}",
+                    "hintPayload": "",
+                    "clientState": {"currentSongID": current_song_id},
                 }
                 if session_id:
                     params["sessionID"] = session_id
@@ -145,9 +145,17 @@ class MusicBuddy:
                 "PollMessageChunk",
                 {"msgID": message_id, "lastChunkIdx": cursor, "abortReason": 0, "appEntrance": 0},
             )
-            _check_code(response, "retCode", "poll")
-            messages = response.get("respMsg", [])
-            if not isinstance(messages, list):
+            status = response.get("retCode")
+            if type(status) is not int:
+                raise MusicBuddyError("Invalid MusicBuddy poll result code")
+            # QQ uses 0 when the reply is still pending and 1 for available chunks.
+            if status == 0:
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
+            if status != 1:
+                raise MusicBuddyError(f"MusicBuddy poll failed (code {status})")
+            messages = response.get("respMsg")
+            if not isinstance(messages, list) or not messages:
                 raise MusicBuddyError("MusicBuddy returned an invalid chunk list")
             for raw_chunk in messages:
                 chunk = _object(raw_chunk, "chunk")

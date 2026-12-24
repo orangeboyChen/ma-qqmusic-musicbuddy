@@ -36,13 +36,13 @@ Open [the test Music Assistant](http://127.0.0.1:18095). The container binds onl
 
 1. In MA, connect the **QQ Music** music source using its normal sign-in and add **QQ Music MusicBuddy** under **Settings → Plugins**.
 2. Open **Extras → QQ Music MusicBuddy**. Send a message, then ask a follow-up. The two messages should appear in one chat. Ask for songs and check that the response includes a recommendation list. If the QQ source works but MusicBuddy rejects the request, note which operation and upstream code the page reports. Passing the offline suite does not establish QQ account access to MusicBuddy.
-3. In the plugin settings, set **MusicBuddy voices** to original QQ timbre IDs available to your account. Enter `Name=ID,Other name=Other ID`. The catalog that maps display names such as 鹿鸣 to their native IDs remains unverified. **关闭语音播报** works for checking the song path without those IDs.
+3. Use **MusicBuddy voices** in the plugin settings to configure the original voice choices. The official QQ MusicBuddy WebView includes `鹿鸣=timbre_luming,晋一=timbre_jinyi` as fallback choices. Select **关闭语音播报** to check the song path without narration.
 4. Choose an available MA player, pick the voice and click **加入下一首**. Inspect that player's queue. Each successful spoken clip should appear before its matching track. A Docker Desktop test instance may need a manually configured player or a supported browser player if LAN discovery does not reach it.
 
 Stop the Docker test instance with `Ctrl-C`. A running MA installation and its settings are separate from this test container.
 
 ## Compatibility
 
-The QQ business request shapes were inspected in QQ Music for Mac 11.12.0 build 73289. The plugin targets MA's provider-page and local developer-provider APIs and the QQ Music source using `qqmusic-api-python==0.9.1`. Live QQ MusicBuddy account access, the original voice catalog, and playback on a real speaker remain to be verified.
+The QQ business request shapes were inspected in QQ Music for Mac 11.12.0 build 73289. The plugin targets MA's provider-page and local developer-provider APIs and the QQ Music source using `qqmusic-api-python==0.9.1`. Live text chat was verified through the plugin on a dev MA instance. Live track recommendations, narration playback, and speaker playback are still unverified.
 
 MusicBuddy keeps the latest conversation separately for each logged-in MA user while the plugin runs. If a narration segment is unavailable or expires, its song can still play. This version queues spoken clips before songs. Overlapping songs with narration and automatic refill are future work.
