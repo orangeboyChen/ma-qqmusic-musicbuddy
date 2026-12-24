@@ -1,31 +1,48 @@
 # MA QQ Music MusicBuddy
 
-Music Assistant plugin for the original QQ Music MusicBuddy. It has a chat page under **Extras**. Keep talking in the same MusicBuddy session, select a QQ narration voice and a player, then queue the current recommendations with their original narration.
+Experimental Music Assistant integration for QQ Music MusicBuddy. The MA-hosted page under **Extras** is a test interface for the QQ service. It exercises continued chat, timbre selection, and the MA playback queue. The original QQ Music interface runs in a WebView hosted by the QQ app.
 
 The plugin sends `AiAssist`, `PollMessageChunk` and `GetSongTTS` through the account already connected to MA's QQ Music source. MA resolves recommended tracks by their QQ song IDs and handles playback. The first version queues each spoken segment directly before its song.
 
-## Install in a test MA server
+## Verify locally without a QQ account
 
-Use a Music Assistant server and frontend with provider pages and the local developer-provider loader. The plugin targets the server API at [9e71e65](https://github.com/music-assistant/server/tree/9e71e65427255e29f55e7e7affbda8f131ac37c6) and the QQ Music source using `qqmusic-api-python==0.9.1`.
-
-1. Clone this repository where the MA server can read it. For a container install, mount the checkout in the server container.
-2. Start your test MA server with `PYTHONDEVMODE=1` and add `--dev-providers-dir /absolute/path/to/ma-qqmusic-musicbuddy` to its existing `mass` arguments.
-3. Connect **QQ Music** as a music source in MA, then add **QQ Music MusicBuddy** under **Settings → Plugins**.
-4. In the plugin settings, set **MusicBuddy voices** to the QQ timbre IDs available to your account. The format is `Name=ID,Other name=Other ID`. The voice catalog and mappings from display names such as 鹿鸣 to native IDs have yet to be verified.
-5. Open **Extras → QQ Music MusicBuddy**. Send a message and review the reply. Choose a configured voice and a MA player, then click **加入下一首** to enqueue the batch. **关闭语音播报** queues the songs without narration.
-
-## Prototype status
-
-The business request shapes were inspected in QQ Music for Mac 11.12.0 build 73289. CI uses synthetic responses and tests the MA plugin page, QQ SDK request construction, conversation continuity, and queue handoff without connecting to QQ Music or an audio player. Live MusicBuddy access through an MA-linked QQ account, voice IDs, and playback on a real MA server remain to be verified.
-
-Conversational replies without songs still appear in chat. The page keeps the latest session separately for each logged-in MA user while the plugin runs. Unavailable or expired narration can be skipped so the associated songs remain playable. The plugin queues speech and music as consecutive items in this version. Overlapping a song with speech and automatic queue refill are future work.
-
-## Development
+Install [Bun](https://bun.sh/docs/installation) and [uv](https://docs.astral.sh/uv/getting-started/installation/). The browser test also uses Node.js with Playwright.
 
 ```sh
+cd ~/Project/ma-qqmusic-musicbuddy
+bun install --frozen-lockfile
 uv sync --locked
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-node --check qqmusic_musicbuddy/web/app.js
-uv run --locked python -m pytest --cov=qqmusic_musicbuddy --cov-report=term-missing
+bun run playwright install chromium --only-shell
+bun run verify
 ```
+
+This runs ESLint and TypeScript checking, rebuilds the browser bundle, and then runs the Python provider tests and two Chromium tests. The tests cover a continuing conversation, selecting a voice, enqueuing the recommendations, and retaining the message on an API error.
+
+To check the page yourself, run `bun run preview` and open [the local preview](http://127.0.0.1:8896). Say hello, then ask for a recommendation. Pick a fixture voice and click **加入下一首**. You should see two songs and two narration entries reported in the simulated queue. The preview uses the actual plugin page handlers, with fixture QQ replies and a fake MA player queue. It fetches no audio.
+
+## Verify on a real MA test instance
+
+For a separate test installation with Docker, run from the repository root:
+
+```sh
+docker run --rm --name musicbuddy-ma-test \
+  -p 127.0.0.1:18095:8095 \
+  --mount "type=bind,source=$PWD/qqmusic_musicbuddy,target=/providers/qqmusic_musicbuddy,readonly" \
+  -e PYTHONDEVMODE=1 \
+  ghcr.io/music-assistant/server:dev --dev-providers-dir /providers
+```
+
+Open [the test Music Assistant](http://127.0.0.1:18095). The container binds only to localhost and uses independent temporary server data. For a source install instead, start a current MA server in development mode with `PYTHONDEVMODE=1` and `--dev-providers-dir /absolute/path/to/ma-qqmusic-musicbuddy`. The MA frontend must support provider pages. The browser bundle is already in the checkout, so MA itself needs no Bun installation.
+
+1. In MA, connect the **QQ Music** music source using its normal sign-in and add **QQ Music MusicBuddy** under **Settings → Plugins**.
+2. Open **Extras → QQ Music MusicBuddy**. Send a message, then ask a follow-up. The two messages should appear in one chat. Ask for songs and check that the response includes a recommendation list. If the QQ source works but MusicBuddy rejects the request, note which operation and upstream code the page reports. Passing the offline suite does not establish QQ account access to MusicBuddy.
+3. In the plugin settings, set **MusicBuddy voices** to original QQ timbre IDs available to your account. Enter `Name=ID,Other name=Other ID`. The catalog that maps display names such as 鹿鸣 to their native IDs remains unverified. **关闭语音播报** works for checking the song path without those IDs.
+4. Choose an available MA player, pick the voice and click **加入下一首**. Inspect that player's queue. Each successful spoken clip should appear before its matching track. A Docker Desktop test instance may need a manually configured player or a supported browser player if LAN discovery does not reach it.
+
+Stop the Docker test instance with `Ctrl-C`. A running MA installation and its settings are separate from this test container.
+
+## Compatibility
+
+The QQ business request shapes were inspected in QQ Music for Mac 11.12.0 build 73289. The plugin targets MA's provider-page and local developer-provider APIs and the QQ Music source using `qqmusic-api-python==0.9.1`. Live QQ MusicBuddy account access, the original voice catalog, and playback on a real speaker remain to be verified.
+
+MusicBuddy keeps the latest conversation separately for each logged-in MA user while the plugin runs. If a narration segment is unavailable or expires, its song can still play. This version queues spoken clips before songs. Overlapping songs with narration and automatic refill are future work.

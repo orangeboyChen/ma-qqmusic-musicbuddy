@@ -25,6 +25,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, SoundEffect, Track
 from music_assistant_models.streamdetails import StreamDetails
+from qqmusic_api.core.exceptions import CgiApiException, GlobalApiError, HTTPError
 from qqmusic_api.core.request import CgiRequest
 
 from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program, Song
@@ -84,9 +85,14 @@ def build_client(provider: QQMusicProvider) -> MusicBuddy:
         try:
             return await provider._run_with_session(pending)
         except MusicAssistantError as err:
-            raise MusicBuddyError(
-                f"QQ Music could not complete {method} for this account."
-            ) from err
+            cause = err.__cause__
+            if isinstance(cause, (CgiApiException, GlobalApiError)):
+                detail = f"QQ code {cause.code}"
+            elif isinstance(cause, HTTPError):
+                detail = f"HTTP {cause.status_code}"
+            else:
+                detail = type(cause or err).__name__
+            raise MusicBuddyError(f"MusicBuddy {method} failed ({detail}).") from err
         finally:
             # The provider can fail during credential refresh before it awaits the request.
             pending.close()
