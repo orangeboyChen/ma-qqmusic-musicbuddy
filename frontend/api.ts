@@ -61,9 +61,14 @@ async function request<T>(
   const data: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const result = serverError.safeParse(data);
-    throw new Error(
-      result.success ? result.data.error : "页面会话可能已过期，请从 MA 重新打开音乐搭子。",
-    );
+    if (result.success) throw new Error(result.data.error);
+    if (response.status === 410 || response.status === 401) {
+      throw new Error("页面会话已失效，请从 MA 重新打开音乐搭子。");
+    }
+    if (response.status === 403) {
+      throw new Error("没有访问权限，请检查 MA 账号的队列控制权限和网页控制台开关。");
+    }
+    throw new Error(`音乐搭子请求失败（HTTP ${String(response.status)}），请查看 MA 服务端日志。`);
   }
   const result = schema.safeParse(data);
   if (!result.success) {

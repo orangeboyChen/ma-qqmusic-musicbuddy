@@ -1,11 +1,16 @@
 """Boot an isolated MA server with the dev folder, without credentials or a player."""
 
 import importlib
+import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ProviderTier
+from music_assistant_models.player_queue import PlayerQueue
 
 
 @pytest.mark.skipif(os.getenv("MA_TEST_BOOT") != "1", reason="Runs in the MA image job")
@@ -47,5 +52,25 @@ async def test_community_provider_boot(tmp_path):
         await buddy.handle_async_init()
         try:
             await buddy.loaded_in_mass()
+            # Real users reach both endpoints after startup, when at least one queue exists.
+            auth = importlib.import_module(
+                "music_assistant.controllers.webserver.helpers.auth_middleware"
+            )
+            user = User(user_id="test", username="listener", role=UserRole.ADMIN)
+            queue = PlayerQueue(
+                queue_id="speaker", active=True, display_name="Speaker", available=True, items=0
+            )
+            with (
+                auth.user_auth_context(user),
+                patch.object(type(mass.player_queues), "all_queues", return_value=(queue,)),
+            ):
+                assert buddy._active_queue() is queue
+                entries = await buddy.get_config_entries()
+                assert any(o.key == "musicbuddy_enabled" for o in entries)
+                response = await buddy.handle_page_request(
+                    make_mocked_request("GET", "/state"), "state"
+                )
+                assert response.status == 200
+                assert json.loads(response.body)["queue"]["tracks"] == []
         finally:
             await buddy.unload()

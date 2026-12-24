@@ -210,7 +210,10 @@ async def test_diary_empty_queue_and_existing_chat_song(rig):
     assert rig.queues.play_media.await_args.args[1].item_id == "99"
 
 
-async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig, monkeypatch):
+@pytest.mark.parametrize("separate_ids", [False, True])
+async def test_background_voice_uses_only_native_overlay_and_preserves_track(
+    rig, monkeypatch, separate_ids
+):
     await rig.provider.handle_async_init()
     provider = rig.provider
     mass = provider.mass
@@ -263,7 +266,10 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
         get_player=lambda _: SimpleNamespace(player_id="test", volume_muted=False),
         _announces_in_place=lambda *_: protocol,
     )
-    rig.queues.player_id_for = lambda _: "test"
+    if separate_ids:
+        rig.queues.player_id_for = lambda _: "test"
+    look_up = Mock(wraps=mass.players.get_player)
+    mass.players.get_player = look_up
     provider._decode = AsyncMock(return_value=bytes(480))
     await provider._current_text(rig.user)
     assert provider._player_snapshot()["description"] == "Intro"
@@ -271,6 +277,7 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
     for _ in range(2):
         await provider._queue_event(SimpleNamespace(object_id="speaker"))
     await provider._speaking["speaker"]
+    look_up.assert_called_with("test" if separate_ids else "speaker")
     assert paths
     protocol.play_announcement.assert_awaited_once()
     buddy.narration.assert_awaited_once_with("session", 42, "timbre_luming")
@@ -369,6 +376,23 @@ async def test_native_settings_and_console_access_are_independent(rig, monkeypat
     provider.mass.config.set_raw_provider_config_value.assert_called_once_with(
         provider.instance_id, "musicbuddy_enabled", False
     )
+
+
+@pytest.mark.parametrize("separate_ids", [False, True])
+async def test_settings_and_page_use_the_physical_player(rig, monkeypatch, separate_ids):
+    await rig.provider.handle_async_init()
+    player_id = "living-room" if separate_ids else "speaker"
+    if separate_ids:
+        rig.queues.player_id_for = lambda _: player_id
+    allowed = Mock(side_effect=lambda user, pid, player: pid == player_id)
+    monkeypatch.setattr(rig.module, "has_player_access", allowed)
+    entries = await rig.provider.get_config_entries()
+    assert any(entry.key == "musicbuddy_enabled" for entry in entries)
+    request = SimpleNamespace(method="GET")
+    state = await rig.provider.handle_page_request(request, "state")
+    assert state.status == 200
+    assert json.loads(state.body)["queue"]["tracks"]
+    allowed.assert_called_with(rig.user, player_id, None)
 
 
 async def test_forbidden_page_does_not_serve_assets_or_use_other_players(rig, monkeypatch):

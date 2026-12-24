@@ -345,11 +345,16 @@ class MusicBuddyProvider(PluginProvider):
         hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
         return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
 
+    def _queue_player_id(self, queue_id: str) -> str:
+        """MA 2.11 uses the player ID directly. Newer servers map independent queue IDs."""
+        resolve = getattr(self.mass.player_queues, "player_id_for", None)
+        return queue_id if resolve is None else resolve(queue_id)
+
     def _can_control(self, user: User | None, queue_id: str) -> bool:
         """Recheck the physical player and user even for background callbacks."""
         if not user or not has_scope(user, Scope.QUEUES_CONTROL):
             return False
-        player_id = self.mass.player_queues.player_id_for(queue_id)
+        player_id = self._queue_player_id(queue_id)
         return has_player_access(user, player_id, self.mass.players.get_player(player_id))
 
     def _active_queue(self) -> PlayerQueue | None:
@@ -933,7 +938,7 @@ class MusicBuddyProvider(PluginProvider):
             if not pcm or self._playing.get(queue_id) != (target.queue_item_id, voice):
                 return
             controller = self.mass.player_queues
-            player = self.mass.players.get_player(controller.player_id_for(queue_id))
+            player = self.mass.players.get_player(self._queue_player_id(queue_id))
             if not player or player.volume_muted:
                 return
             # MA's generic announcement fallback pauses the music. Only use the

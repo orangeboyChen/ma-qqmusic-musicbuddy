@@ -4,6 +4,21 @@ test.beforeEach(async ({request}) => {
   expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
 });
 
+for (const [code, expected] of [
+  [500, "HTTP 500"],
+  [410, "页面会话已失效"],
+  [403, "没有访问权限"],
+] as const) {
+  test(`reports MA state errors accurately (HTTP ${String(code)})`, async ({page}) => {
+    await page.route("**/state", (route) => route.fulfill({
+      status: code, contentType: "text/plain", body: "Unavailable",
+      headers: {"Access-Control-Allow-Origin": "*"},
+    }));
+    await page.goto("/");
+    await expect(page.getByRole("status")).toContainText(expected);
+  });
+}
+
 test("shows the original view with its queue, chat, voice and device location", async ({page, context}) => {
   await context.grantPermissions(["geolocation"], {origin: "http://127.0.0.1:8896"});
   await context.setGeolocation({latitude: 39.9075, longitude: 116.3972});

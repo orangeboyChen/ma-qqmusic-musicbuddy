@@ -147,7 +147,6 @@ def make_rig(monkeypatch):
         player.state = PlaybackState.PAUSED
 
     queues = SimpleNamespace(
-        player_id_for=lambda queue: queue,
         all_queues=lambda: [player],
         get=lambda key: player if key == player.queue_id else None,
         items=lambda _queue_id, limit=500, offset=0: items[offset : offset + limit],
