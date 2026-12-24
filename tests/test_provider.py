@@ -208,11 +208,12 @@ async def test_diary_empty_queue_and_existing_chat_song(rig):
     assert rig.queues.play_media.await_args.args[1].item_id == "99"
 
 
+@pytest.mark.parametrize("player_status", ["unmuted", "muted", "unknown", "missing"])
 @pytest.mark.parametrize("reopen", [False, True])
 @pytest.mark.parametrize("fail_first", [False, True])
 @pytest.mark.parametrize("separate_ids", [False, True])
 async def test_background_voice_mixes_pcm_and_preserves_track(
-    rig, monkeypatch, separate_ids, fail_first, reopen
+    rig, monkeypatch, separate_ids, fail_first, reopen, player_status
 ):
     await rig.provider.handle_async_init()
     provider = rig.provider
@@ -263,9 +264,15 @@ async def test_background_voice_mixes_pcm_and_preserves_track(
         provider._mixer.active["speaker"] = {1}
 
     rig.queues.play_index.side_effect = reopen_stream
-    mass.players = SimpleNamespace(
-        get_player=lambda _: SimpleNamespace(player_id="test", volume_muted=False),
+    reported_player = (
+        None
+        if player_status == "missing"
+        else SimpleNamespace(
+            player_id="test",
+            volume_muted={"unmuted": False, "muted": True, "unknown": None}[player_status],
+        )
     )
+    mass.players = SimpleNamespace(get_player=lambda _: reported_player)
     if separate_ids:
         rig.queues.player_id_for = lambda _: "test"
     look_up = Mock(wraps=mass.players.get_player)

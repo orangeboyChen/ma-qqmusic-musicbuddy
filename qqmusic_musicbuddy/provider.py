@@ -924,14 +924,10 @@ class MusicBuddyProvider(PluginProvider):
             if not pcm or self._playing.get(queue_id) != (target.queue_item_id, voice):
                 return
             controller = self.mass.player_queues
-            player_id = self._queue_player_id(queue_id)
-            player = self.mass.players.get_player(player_id)
-            if not player or player.volume_muted:
-                self.logger.info("MusicBuddy narration deferred: player unavailable or muted")
-                return
             queue = controller.get(queue_id)
             if (
                 not queue
+                or not queue.available
                 or queue.state != PlaybackState.PLAYING
                 or not queue.current_item
                 or queue.current_item.queue_item_id != target.queue_item_id
