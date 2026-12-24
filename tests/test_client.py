@@ -350,3 +350,14 @@ async def test_continuation_matches_native_intent_and_resumes_only_its_reply():
     assert call.await_args_list[1].args[1] == "PollMessageChunk"
     assert call.await_args_list[1].args[2]["msgID"] == "continuation"
     assert [song.id for song in program.songs] == [42]
+
+
+async def test_external_song_preparation_uses_the_native_business_operation():
+    call = AsyncMock(return_value={"code": 0})
+    await MusicBuddy(call).prepare_song("session", 42)
+    call.assert_awaited_once_with(
+        NARRATION_MODULE, "UpdateSongText", {"session_id": "session", "songids": [42]}
+    )
+    call.return_value = {"code": 9}
+    with pytest.raises(MusicBuddyError, match="preparation failed"):
+        await MusicBuddy(call).prepare_song("session", 42)

@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "Spoken introductions",
-      "description": "Mix introductions into the music stream on the server, lowering music during speech. No player announcement capability is required."
+      "description": "Mix QQ introductions into the music stream. Other sources try metadata matching through the selected QQ account; playback keeps its original source."
     },
     "timbre": {
       "label": "Voice"

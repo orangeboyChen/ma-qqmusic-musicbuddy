@@ -61,6 +61,57 @@ async def test_community_provider_boot(tmp_path):
             assert helper_response.headers["Permissions-Policy"] == "geolocation=(self)"
             assert "sandbox" not in helper_response.headers["Content-Security-Policy"]
             assert "frame-ancestors 'none'" in helper_response.headers["Content-Security-Policy"]
+            # Matching operates on MA's real media models without mutating their mappings.
+            from music_assistant_models.media_items import ProviderMapping, Track
+
+            from qqmusic_musicbuddy.matching import TrackIdentity, choose_match
+
+            external_track = Track.from_dict(
+                {
+                    "item_id": "external-id",
+                    "provider": "spotify-test",
+                    "provider_mappings": [],
+                    "name": "Synthetic Song",
+                    "duration": 180,
+                    "artists": [
+                        {
+                            "item_id": "artist",
+                            "provider": "spotify-test",
+                            "name": "Example Artist",
+                            "media_type": "artist",
+                        }
+                    ],
+                }
+            )
+            qq_track = Track.from_dict(
+                {
+                    "item_id": "qq-mid",
+                    "provider": "qq-test",
+                    "provider_mappings": [],
+                    "name": "Synthetic Song",
+                    "duration": 180,
+                    "artists": [
+                        {
+                            "item_id": "qq-artist",
+                            "provider": "qq-test",
+                            "name": "Example Artist",
+                            "media_type": "artist",
+                        }
+                    ],
+                }
+            )
+            qq_track.provider_mappings.add(
+                ProviderMapping(
+                    item_id="qq-mid",
+                    provider_domain="qqmusic",
+                    provider_instance="qq-test",
+                    available=True,
+                )
+            )
+            assert (
+                choose_match(TrackIdentity.read(external_track), [qq_track], "qq-test") == "qq-mid"
+            )
+            assert not external_track.provider_mappings
             # Real users reach both endpoints after startup, when at least one queue exists.
             auth = importlib.import_module(
                 "music_assistant.controllers.webserver.helpers.auth_middleware"

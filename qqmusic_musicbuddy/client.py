@@ -401,6 +401,21 @@ class MusicBuddy:
             and item.get("name")
         ]
 
+    async def prepare_song(self, session_id: str, song_id: int) -> None:
+        """Ask QQ to prepare its original introduction for a matched external track."""
+        if not session_id or song_id <= 0:
+            raise MusicBuddyError("Introduction preparation needs a session and song ID")
+        try:
+            async with asyncio.timeout(6):
+                response = await self._call(
+                    NARRATION_MODULE,
+                    "UpdateSongText",
+                    {"session_id": session_id, "songids": [song_id]},
+                )
+        except TimeoutError as err:
+            raise MusicBuddyError("Introduction preparation timed out") from err
+        _check_code(response, "code", "preparation")
+
     async def song_text(self, session_id: str, song_id: int) -> str:
         """Get the current song's introduction even if spoken output is off."""
         try:

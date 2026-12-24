@@ -38,6 +38,7 @@ from qqmusic_api.core.request import CgiRequest
 from qqmusic_api.modules.song import SongQueryInfo
 
 from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program
+from .matching import TrackIdentity, choose_match
 from .stream_mix import StreamMixer
 from .weather import city_weather, location_weather
 
@@ -153,6 +154,10 @@ async def _json_response(data: Any, *, status: int = 200) -> web.Response:
     return web.Response(body=body, content_type="application/json", status=status)
 
 
+class NoNarrationMatch(MusicBuddyError):
+    """External metadata does not identify a reliable QQ recording."""
+
+
 class MusicBuddyProvider(PluginProvider):
     """Use the QQ MusicBuddy service and MA's existing player queues."""
 
@@ -174,6 +179,10 @@ class MusicBuddyProvider(PluginProvider):
         )
         self._pending = self.mass.config.get(f"{self._settings_key}/pending")
         self._timbres: dict[str, list[dict[str, str]]] = {}
+        self._song_matches: dict[tuple[str, str, TrackIdentity], tuple[float, int | None]] = {}
+        self._match_tasks: dict[tuple[str, str, TrackIdentity], asyncio.Task[int | None]] = {}
+        self._prepared_intros: dict[tuple[str, str, str, int], float] = {}
+        self._intro_tasks: dict[tuple[str, str, str, int], asyncio.Task[None]] = {}
         self._text_retry: dict[str, float] = {}
         self._descriptions: dict[str, tuple[str, str]] = {}
         self._location_routes: list[str] = []
@@ -220,12 +229,22 @@ class MusicBuddyProvider(PluginProvider):
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
-        tasks = (*self._speaking.values(), *self._text_tasks, *self._refilling.values())
+        tasks = (
+            *self._speaking.values(),
+            *self._text_tasks,
+            *self._refilling.values(),
+            *self._match_tasks.values(),
+            *self._intro_tasks.values(),
+        )
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._speaking.clear()
         self._refilling.clear()
+        self._match_tasks.clear()
+        self._intro_tasks.clear()
+        self._song_matches.clear()
+        self._prepared_intros.clear()
         self._view = None
         self._text_tasks.clear()
         if is_removed:
@@ -939,6 +958,14 @@ class MusicBuddyProvider(PluginProvider):
             None,
         )
 
+    def _narratable(self, station: dict[str, Any], item: QueueItem) -> bool:
+        return bool(
+            item.media_type == MediaType.TRACK
+            and item.media_item
+            and not self._ours(item)
+            and (not item.userid or item.userid == station["user"])
+        )
+
     def _voice(self, station: dict[str, Any]) -> str | None:
         return self._selected_voices.get(station["user"], "timbre_luming")
 
@@ -1013,7 +1040,7 @@ class MusicBuddyProvider(PluginProvider):
                 and voice
                 and item
                 and queue.state == PlaybackState.PLAYING
-                and self._target(station, item)
+                and self._narratable(station, item)
             )
             else None
         )
@@ -1164,8 +1191,13 @@ class MusicBuddyProvider(PluginProvider):
         """Mix QQ's speech into the music PCM before MA encodes it for the player."""
         try:
             async with asyncio.timeout(25):
+                session = station["session"]
                 client, song_id = await self._context(station, target)
-                narration = await client.narration(station["session"], song_id, voice)
+                if not self._external_current(station, target, session, voice):
+                    return
+                narration = await client.narration(session, song_id, voice)
+                if not self._external_current(station, target, session, voice):
+                    return
                 if narration.text:
                     self._descriptions[queue_id] = target.queue_item_id, narration.text
                 if not narration.urls:
@@ -1212,6 +1244,9 @@ class MusicBuddyProvider(PluginProvider):
             self._last_spoken[queue_id] = target.queue_item_id, voice
             self._speech_retry.pop(queue_id, None)
             self.logger.info("MusicBuddy narration mixed into the music stream")
+        except NoNarrationMatch as err:
+            self._speech_retry[queue_id] = monotonic() + 300
+            self.logger.info("MusicBuddy skipped external narration: %s", err)
         except (
             ClientError,
             TimeoutError,
@@ -1225,16 +1260,122 @@ class MusicBuddyProvider(PluginProvider):
         target, text = self._descriptions.get(queue_id, ("", ""))
         return text if tracks and tracks[0]["queue_item_id"] == target else ""
 
+    @staticmethod
+    def _finish_lookup(tasks: dict[Any, Any], key: Any, task: asyncio.Task[Any]) -> None:
+        if tasks.get(key) is task:
+            tasks.pop(key, None)
+        if not task.cancelled():
+            task.exception()  # A stopped caller may have left a shared lookup without waiters.
+
+    async def _matched_song(self, user: User, account: QQMusicProvider, target: QueueItem) -> int:
+        profile = TrackIdentity.read(target.media_item, target.duration)
+        if not profile.searchable:
+            raise NoNarrationMatch("Source track has insufficient matching metadata")
+        key = user.user_id, account.instance_id, profile
+        if (cached := self._song_matches.get(key)) and cached[0] > monotonic():
+            if cached[1] is None:
+                raise NoNarrationMatch("No reliable QQ match for this track")
+            return cached[1]
+
+        async def search() -> int | None:
+            try:
+                media = target.media_item
+                artists = " ".join(a.name for a in getattr(media, "artists", ()) or ())
+                query = f"{media.name} {artists}".strip()[:250]
+                with user_auth_context(user):
+                    async with asyncio.timeout(10):
+                        result = await account.search(query, [MediaType.TRACK], limit=8)
+                        mid = await asyncio.to_thread(
+                            choose_match, profile, result.tracks, account.instance_id
+                        )
+                        song_id = await account._resolve_song_id(mid) if mid else None
+                self._song_matches[key] = monotonic() + (21600 if song_id else 300), song_id
+                while len(self._song_matches) > 256:
+                    self._song_matches.pop(next(iter(self._song_matches)))
+                return song_id
+            finally:
+                if self._match_tasks.get(key) is asyncio.current_task():
+                    self._match_tasks.pop(key, None)
+
+        if key not in self._match_tasks:
+            task = asyncio.create_task(search())
+            self._match_tasks[key] = task
+            task.add_done_callback(lambda done: self._finish_lookup(self._match_tasks, key, done))
+        song_id = await asyncio.shield(self._match_tasks[key])
+        if song_id is None:
+            raise NoNarrationMatch("No reliable QQ match for this track")
+        return song_id
+
+    async def _prepare_intro(
+        self, station: dict[str, Any], client: MusicBuddy, song_id: int
+    ) -> None:
+        key = station["user"], station["account"], station["session"], song_id
+        if self._prepared_intros.get(key, 0) > monotonic():
+            return
+
+        async def prepare() -> None:
+            try:
+                await client.prepare_song(key[2], song_id)
+                self._prepared_intros[key] = monotonic() + 600
+                while len(self._prepared_intros) > 256:
+                    self._prepared_intros.pop(next(iter(self._prepared_intros)))
+            finally:
+                if self._intro_tasks.get(key) is asyncio.current_task():
+                    self._intro_tasks.pop(key, None)
+
+        if key not in self._intro_tasks:
+            task = asyncio.create_task(prepare())
+            self._intro_tasks[key] = task
+            task.add_done_callback(lambda done: self._finish_lookup(self._intro_tasks, key, done))
+        await asyncio.shield(self._intro_tasks[key])
+
+    def _external_current(
+        self, station: dict[str, Any], target: QueueItem, session: str, voice: str | None
+    ) -> bool:
+        queue = self.mass.player_queues.get(target.queue_id)
+        return bool(
+            not self._closing
+            and self._stations.get(target.queue_id) is station
+            and station.get("enabled")
+            and station.get("session") == session
+            and voice
+            and self._voice(station) == voice
+            and queue
+            and queue.available
+            and queue.state == PlaybackState.PLAYING
+            and queue.current_item
+            and queue.current_item.queue_item_id == target.queue_item_id
+            and self._narratable(station, target)
+        )
+
     async def _context(self, station: dict[str, Any], target: QueueItem) -> tuple[MusicBuddy, int]:
         user = await self.mass.webserver.auth.get_user(station["user"])
-        mid = self._target(station, target)
-        if not user or not mid:
+        if not user or not self._narratable(station, target):
             raise MusicBuddyError("Song no longer available")
         if not self._can_control(user, target.queue_id):
             raise MusicBuddyError("Player access revoked")
         account = self._account(user, station["account"])
-        song_id = station["songs"].get(mid) or await account._resolve_song_id(mid)
-        return build_client(account), song_id
+        client = build_client(account)
+        if mid := self._target(station, target):
+            song_id = station["songs"].get(mid) or await account._resolve_song_id(mid)
+            return client, song_id
+        session, voice = station["session"], self._voice(station)
+        if not self._external_current(station, target, session, voice):
+            raise MusicBuddyError("External narration is no longer enabled")
+        song_id = await self._matched_song(user, account, target)
+        user = await self.mass.webserver.auth.get_user(station["user"])
+        if (
+            station["account"] != account.instance_id
+            or not self._external_current(station, target, session, voice)
+            or not self._can_control(user, target.queue_id)
+        ):
+            raise MusicBuddyError("Playback or access changed while matching")
+        await self._prepare_intro(station, client, song_id)
+        if station["account"] != account.instance_id or not self._external_current(
+            station, target, session, voice
+        ):
+            raise MusicBuddyError("Playback changed while preparing narration")
+        return client, song_id
 
     async def _current_text(self, user: User) -> None:
         queue = self._active_queue()
@@ -1246,8 +1387,13 @@ class MusicBuddyProvider(PluginProvider):
             queue.queue_id, limit=2, offset=queue.current_index or 0
         )
         target = next((item for item in items if not self._ours(item)), None)
-        if not target or not self._target(station, target):
+        if not target or not self._narratable(station, target):
             return
+        if not self._target(station, target) and (
+            not self._voice(station) or queue.state != PlaybackState.PLAYING
+        ):
+            return
+        session = station["session"]
         key = target.queue_item_id
         if self._text_retry.get(key, 0) > monotonic():
             return
@@ -1258,9 +1404,18 @@ class MusicBuddyProvider(PluginProvider):
         try:
             client, song_id = await self._context(station, target)
             text = await client.song_text(station["session"], song_id)
-            if text:
+            current = self.mass.player_queues.get(queue.queue_id)
+            if (
+                text
+                and self._stations.get(queue.queue_id) is station
+                and station.get("enabled")
+                and station.get("session") == session
+                and current
+                and current.current_item
+                and current.current_item.queue_item_id == key
+            ):
                 self._descriptions[queue.queue_id] = key, text
-        except MusicBuddyError, MusicAssistantError:
+        except MusicBuddyError, MusicAssistantError, TimeoutError, ClientError, OSError:
             return
 
     @staticmethod
