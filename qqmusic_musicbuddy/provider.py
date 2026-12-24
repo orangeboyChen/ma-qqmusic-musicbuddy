@@ -34,7 +34,6 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 from qqmusic_api.core.exceptions import CgiApiException, GlobalApiError, HTTPError
 from qqmusic_api.core.request import CgiRequest
@@ -202,6 +201,8 @@ class MusicBuddyProvider(PluginProvider):
         self._text_tasks: set[asyncio.Task[None]] = set()
         self._playing: dict[str, tuple[str, str] | None] = {}
         self._last_spoken: dict[str, tuple[str, str]] = {}
+        self._speech_retry: dict[str, float] = {}
+        self._announcing: set[str] = set()
         self._row_ids: dict[str, int] = {}
         self._row_sequence = 0
         self._view: str | None = None
@@ -779,6 +780,8 @@ class MusicBuddyProvider(PluginProvider):
                     result["queue"] = self._player_snapshot()
                 except (MusicAssistantError, MusicBuddyError, TimeoutError) as err:
                     result["queue_error"] = f"MA 未能更新待播列表 ({type(err).__name__})。"
+        if selected and self._same_queue(selected):
+            self._observe(selected.queue_id)
         return result
 
     def _valid_voice(self, voice: str, user: User) -> bool:
@@ -863,6 +866,7 @@ class MusicBuddyProvider(PluginProvider):
         if queue.current_item:
             self._text_retry.pop(queue.current_item.queue_item_id, None)
         self._last_spoken.pop(key, None)
+        self._speech_retry.pop(key, None)
         if self._pending == user.user_id:
             self._save_pending(None)
         self._mirror(user, CONF_BUDDY, enabled)
@@ -886,6 +890,16 @@ class MusicBuddyProvider(PluginProvider):
             return
         item = queue.current_item
         voice = self._voice(station)
+        # MA temporarily pauses the queue while handling a non-mixing announcement.
+        prior = self._playing.get(queue_id)
+        if (
+            queue_id in self._announcing
+            and station.get("enabled")
+            and prior
+            and voice == prior[1]
+            and (item is None or item.queue_item_id == prior[0])
+        ):
+            return
         key = (
             (item.queue_item_id, voice)
             if (
@@ -902,12 +916,17 @@ class MusicBuddyProvider(PluginProvider):
         if task and self._playing.get(queue_id) != key:
             task.cancel()
             self._speaking.pop(queue_id, None)
+            task = None
+        if self._playing.get(queue_id) != key:
+            self._speech_retry.pop(queue_id, None)
         self._playing[queue_id] = key
         if not key or not item or not voice:
             return
-        if self._last_spoken.get(queue_id) == key:
+        if self._last_spoken.get(queue_id) == key or (task and not task.done()):
             return
-        self._last_spoken[queue_id] = key
+        if self._speech_retry.get(queue_id, 0) > monotonic():
+            return
+        self._speech_retry[queue_id] = monotonic() + 20
         self._speaking[queue_id] = self.mass.create_task(
             self._speak(queue_id, station, item, voice)
         )
@@ -915,70 +934,59 @@ class MusicBuddyProvider(PluginProvider):
     async def _speak(
         self, queue_id: str, station: dict[str, Any], target: QueueItem, voice: str
     ) -> None:
-        """Render one spoken announcement over an already playing Sendspin session."""
-        from music_assistant.models.player_protocol import NativeAnnouncementUnavailable
-
+        """Give QQ's existing voice clip to MA's player-independent announcement API."""
         try:
             async with asyncio.timeout(25):
                 client, song_id = await self._context(station, target)
-                for attempt in range(3):
-                    if text := await client.song_text(station["session"], song_id):
-                        self._descriptions[queue_id] = target.queue_item_id, text
-                        break
-                    if attempt < 2:
-                        await asyncio.sleep(1)
-                else:
-                    return
                 narration = await client.narration(station["session"], song_id, voice)
-                if not narration.urls or not all(
-                    _allowed_voice_url(url, self._hosts()) for url in narration.urls
-                ):
+                if narration.text:
+                    self._descriptions[queue_id] = target.queue_item_id, narration.text
+                if not narration.urls:
+                    self.logger.info("MusicBuddy narration has no ready audio; will retry")
+                    return
+                if not all(_allowed_voice_url(url, self._hosts()) for url in narration.urls):
+                    self.logger.warning("MusicBuddy narration URL is outside configured domains")
                     return
                 pcm = await self._decode(narration.urls)
             if not pcm or self._playing.get(queue_id) != (target.queue_item_id, voice):
                 return
             controller = self.mass.player_queues
-            player = self.mass.players.get_player(self._queue_player_id(queue_id))
+            player_id = self._queue_player_id(queue_id)
+            player = self.mass.players.get_player(player_id)
             if not player or player.volume_muted:
-                return
-            # MA's generic announcement fallback pauses the music. Only use the
-            # protocol that can duck the live stream while retaining all metadata.
-            resolve = getattr(self.mass.players, "_announces_in_place", None)
-            protocol = resolve(player, None) if resolve else None
-            if not protocol or protocol.provider.domain != "sendspin":
-                self.logger.info("No active Sendspin announcement mixer for this player")
+                self.logger.info("MusicBuddy narration deferred: player unavailable or muted")
                 return
             queue = controller.get(queue_id)
             if (
                 not queue
                 or queue.state != PlaybackState.PLAYING
-                or (
-                    not queue.current_item
-                    or queue.current_item.queue_item_id != target.queue_item_id
-                )
+                or not queue.current_item
+                or queue.current_item.queue_item_id != target.queue_item_id
             ):
                 return
+            user = await self.mass.webserver.auth.get_user(station["user"])
+            if not self._can_control(user, queue_id):
+                raise MusicBuddyError("Player access revoked")
             async with _speech_source(pcm) as source:
-                audio = PlayerMedia(
-                    uri=self.mass.streams.get_announcement_url(player.player_id),
-                    media_type=MediaType.ANNOUNCEMENT,
-                    custom_data={
-                        "announcement_url": source,
-                        "pre_announce": False,
-                        "pre_announce_url": "",
-                        "announce_player_id": protocol.protocol_id,
-                    },
-                )
-                await protocol.play_announcement(audio, None)
+                self._announcing.add(queue_id)
+                try:
+                    with user_auth_context(user):
+                        await self.mass.players.play_announcement(
+                            player_id, url=source, pre_announce=False, volume_level=None
+                        )
+                    self._last_spoken[queue_id] = target.queue_item_id, voice
+                    self._speech_retry.pop(queue_id, None)
+                    self.logger.info("MusicBuddy narration finished")
+                finally:
+                    self._announcing.discard(queue_id)
         except (
-            NativeAnnouncementUnavailable,
             ClientError,
             TimeoutError,
             MusicAssistantError,
             MusicBuddyError,
             OSError,
         ) as err:
-            self.logger.warning("MusicBuddy narration skipped (%s)", type(err).__name__)
+            self.logger.warning("MusicBuddy narration failed (%s); will retry", type(err).__name__)
 
     def _description(self, queue_id: str, tracks: list[dict[str, Any]]) -> str:
         target, text = self._descriptions.get(queue_id, ("", ""))

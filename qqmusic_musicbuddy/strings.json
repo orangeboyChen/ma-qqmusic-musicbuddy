@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "Spoken introductions",
-      "description": "Mix spoken introductions on supported Sendspin players."
+      "description": "Play introductions through MA. Players mix or pause and resume according to their capabilities."
     },
     "timbre": {
       "label": "Voice"

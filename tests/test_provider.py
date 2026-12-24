@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import PlaybackState, QueueOption
 
 from qqmusic_musicbuddy.client import ASSISTANT_MODULE, MusicBuddyError, Narration, Program, Song
 
@@ -210,12 +210,14 @@ async def test_diary_empty_queue_and_existing_chat_song(rig):
     assert rig.queues.play_media.await_args.args[1].item_id == "99"
 
 
+@pytest.mark.parametrize("fail_first", [False, True])
 @pytest.mark.parametrize("separate_ids", [False, True])
-async def test_background_voice_uses_only_native_overlay_and_preserves_track(
-    rig, monkeypatch, separate_ids
+async def test_background_voice_uses_standard_announcement_and_preserves_track(
+    rig, monkeypatch, separate_ids, fail_first
 ):
     await rig.provider.handle_async_init()
     provider = rig.provider
+    provider.logger = Mock()
     mass = provider.mass
     queue = rig.queues.get("speaker")
     original = queue.current_item
@@ -242,13 +244,22 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(
     mass.streams = SimpleNamespace(get_announcement_url=lambda player: "local")
     paths = []
 
-    async def announce(media, volume):
-        assert volume is None and media.media_type == MediaType.ANNOUNCEMENT
+    async def announce(player_id, *, url, pre_announce, volume_level):
+        assert player_id == ("test" if separate_ids else "speaker")
+        assert pre_announce is False and volume_level is None
+        if fail_first and mass.players.play_announcement.await_count == 1:
+            raise MusicBuddyError("HA playback failed")
+        # The standard fallback pauses the music while it announces. The queue event
+        # must not cancel our own task or trigger another copy of the same narration.
+        queue.state = PlaybackState.PAUSED
+        provider._observe("speaker")
+        await asyncio.sleep(0)
+        queue.state = PlaybackState.PLAYING
         from io import BytesIO
 
         from aiohttp import ClientSession
 
-        source = media.custom_data["announcement_url"]
+        source = url
         assert source.startswith("http://127.0.0.1:")
         paths.append(source)
         async with ClientSession() as http, http.get(source) as response:
@@ -257,14 +268,9 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(
         with wave.open(BytesIO(payload), "rb") as voice:
             assert voice.getframerate() == 24000 and voice.getnframes() == 240
 
-    protocol = SimpleNamespace(
-        provider=SimpleNamespace(domain="sendspin"),
-        protocol_id="test",
-        play_announcement=AsyncMock(side_effect=announce),
-    )
     mass.players = SimpleNamespace(
         get_player=lambda _: SimpleNamespace(player_id="test", volume_muted=False),
-        _announces_in_place=lambda *_: protocol,
+        play_announcement=AsyncMock(side_effect=announce),
     )
     if separate_ids:
         rig.queues.player_id_for = lambda _: "test"
@@ -277,10 +283,21 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(
     for _ in range(2):
         await provider._queue_event(SimpleNamespace(object_id="speaker"))
     await provider._speaking["speaker"]
+    if fail_first:
+        assert "speaker" not in provider._last_spoken
+        provider._observe("speaker")
+        assert mass.players.play_announcement.await_count == 1
+        provider._speech_retry["speaker"] = 0
+        await provider._queue_event(SimpleNamespace(object_id="speaker"))
+        await provider._speaking["speaker"]
     look_up.assert_called_with("test" if separate_ids else "speaker")
     assert paths
-    protocol.play_announcement.assert_awaited_once()
-    buddy.narration.assert_awaited_once_with("session", 42, "timbre_luming")
+    assert provider._last_spoken["speaker"] == (original.queue_item_id, "timbre_luming")
+    expected = 2 if fail_first else 1
+    assert mass.players.play_announcement.await_count == expected
+    assert buddy.narration.await_count == expected
+    provider._observe("speaker")
+    assert mass.players.play_announcement.await_count == expected
     assert queue.current_item is original
     rig.queues.play_media.assert_not_awaited()
     queue.state = PlaybackState.PAUSED

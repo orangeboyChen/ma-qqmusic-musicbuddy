@@ -2,7 +2,7 @@
 
 [简体中文](./README.zh-CN.md)
 
-MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Supported Sendspin players can mix spoken introductions into playback after you close the page.
+MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Spoken introductions use MA’s announcement API after you close the page. MA selects native mixing or pauses and restores playback according to the player’s capabilities.
 
 This alpha plugin requires a connected QQ Music provider and an account with access to MusicBuddy. It has yet to be listed in the MA community catalog. Use the source installation below to test it.
 
@@ -29,7 +29,7 @@ For an existing development server, point `--dev-providers-dir` at the repositor
 | Setting | Effect |
 | --- | --- |
 | MusicBuddy | Off initially. Enables the companion for the active queue. Turning it off keeps the queue. |
-| Spoken introductions | Allows background commentary on Sendspin players with native mixing. |
+| Spoken introductions | Plays commentary through MA’s announcement API. |
 | Voice | Choose a voice here or in the original view’s 设置 panel. |
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
 | Narration domains | Advanced allowlist of QQ narration hosts. |
@@ -69,7 +69,7 @@ The browser test uses fixture responses and a silent queue. To preview the real 
 
 MA keeps QQ credentials on the server. Chat text, song identifiers and enabled narration requests go to QQ. Keep temporary provider page URLs private. QQ receives city queries. When needed, [Open-Meteo](https://open-meteo.com/) handles city searches and forecasts. If you grant device location access in a supported browser context, coordinates rounded to two decimal places go to [Nominatim](https://nominatim.openstreetmap.org/) for city lookup and Open-Meteo for weather. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music and Sendspin interfaces. Changes to these interfaces or QQ’s web build may require a plugin update.
+The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music interfaces and the MA announcement API. Changes to these interfaces or QQ’s web build may require a plugin update.
 
 ## License
 

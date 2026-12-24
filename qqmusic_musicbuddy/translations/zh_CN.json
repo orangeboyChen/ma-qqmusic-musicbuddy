@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "语音播报",
-      "description": "在支持混音的 Sendspin 播放器上播报歌曲解说。"
+      "description": "通过 MA 播报解说，由播放器按能力混音或暂停后恢复音乐。"
     },
     "timbre": {
       "label": "音色"
