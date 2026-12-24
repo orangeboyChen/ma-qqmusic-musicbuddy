@@ -1,10 +1,11 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
+import {playerPicker} from "./players";
 import {bindPhoneView} from "./mobile";
-import type {PlayerSnapshot, Weather} from "./api";
+import type {PlayerChoice, PlayerSnapshot, Weather} from "./api";
 
-type FrameState = {accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type FrameState = {players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
-type FrameCommand = {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
+type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
   {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
   {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string} |
@@ -254,6 +255,14 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     };
   }
 
+  const picker = playerPicker(state, async (queueId) => {
+    const next = await send<FrameState>({action: "player", queueId});
+    revision++;
+    Object.assign(state, next);
+    adopt(next.queue);
+    document.getElementById("mb-switch")?.setAttribute("aria-checked", String(next.enabled));
+    for (const listener of listeners) listener(playerState());
+  });
   const listeners = new Set<StateListener>();
   let timer: number | undefined;
   let clock: number | undefined;
@@ -270,8 +279,11 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       if (refreshing || document.hidden) return;
       refreshing = true;
       const started = revision;
-      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice}) => {
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer}) => {
         if (started !== revision) return;
+        state.players = players;
+        state.selectedPlayer = selectedPlayer;
+        picker.refresh();
         const toggle = document.getElementById("mb-switch");
         if (toggle instanceof HTMLButtonElement && !toggle.disabled) {
           state.enabled = enabled;
@@ -377,7 +389,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       else callback?.(playerState());
     }
   }
-  return {Service, native, subscribe, unsubscribe};
+  return {Service, native, subscribe, unsubscribe, mountPicker: (root: HTMLElement) => { picker.mount(root); }};
 }
 
 async function mount(root: HTMLElement) {
@@ -409,6 +421,7 @@ async function mount(root: HTMLElement) {
       role = companion;
       window.parent.postMessage(role ? "mb:role" : "mb:classic", "*");
     }
+    bridge.mountPicker(root);
     const bar = root.querySelector(".ai_radio_top_actions, .ai_radio_companion_top_actions");
     if (bar && toggle.parentElement !== bar) bar.append(toggle);
   };

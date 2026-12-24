@@ -467,3 +467,56 @@ async def test_local_view_requires_reviewed_assets(rig, monkeypatch, tmp_path):
     write()
     with pytest.raises(ValueError, match="Unexpected QQ"):
         view.render_frame(tmp_path)
+
+
+async def test_player_selection_controls_the_chosen_queue_and_survives_restart(rig):
+    from copy import deepcopy
+
+    await rig.provider.handle_async_init()
+    speaker = rig.queues.get("speaker")
+    bedroom = deepcopy(speaker)
+    bedroom.queue_id = "bedroom"
+    bedroom.display_name = "卧室 · 小爱音箱"
+    bedroom.current_item.queue_id = "bedroom"
+    bedroom.current_item.queue_item_id = "bedroom-song"
+    rig.queues.all_queues = lambda: [speaker, bedroom]
+    rig.queues.get = lambda key: {"speaker": speaker, "bedroom": bedroom}.get(key)
+    old_items = rig.queues.items
+    rig.queues.items = lambda key, **kwargs: (
+        [bedroom.current_item] if key == "bedroom" else old_items(key, **kwargs)
+    )
+    rig.provider._select_player(rig.user, "bedroom")
+    state = rig.provider._page_state(rig.user)
+    assert state["selected_player"] == "bedroom"
+    assert state["queue"]["tracks"][0]["queue_item_id"] == "bedroom-song"
+    assert {p["id"] for p in state["players"]} == {"speaker", "bedroom"}
+    assert not rig.queues.play_media.called and not rig.queues.play_index.called
+    await rig.provider._transport({"item": "bedroom-song"}, rig.user)
+    rig.queues.resume.assert_awaited_once_with("bedroom")
+    await rig.provider.handle_async_init()
+    assert rig.provider._active_queue() is bedroom
+
+
+async def test_player_selection_rechecks_access_and_never_falls_back_when_offline(rig, monkeypatch):
+    from copy import deepcopy
+
+    await rig.provider.handle_async_init()
+    speaker = rig.queues.get("speaker")
+    bedroom = deepcopy(speaker)
+    bedroom.queue_id = "bedroom"
+    rig.queues.all_queues = lambda: [speaker, bedroom]
+    rig.queues.get = lambda key: {"speaker": speaker, "bedroom": bedroom}.get(key)
+    rig.provider._select_player(rig.user, "bedroom")
+    bedroom.available = False
+    assert rig.provider._active_queue() is None
+    with pytest.raises(MusicBuddyError, match="不可用"):
+        rig.provider._select_player(rig.user, "bedroom")
+    with pytest.raises(MusicBuddyError, match="播放器"):
+        await rig.provider._transport({"item": "fixture-a"}, rig.user)
+    rig.queues.resume.assert_not_awaited()
+    bedroom.available = True
+    monkeypatch.setattr(rig.provider, "_can_control", lambda user, key: key == "speaker")
+    assert rig.provider._active_queue() is None
+    assert [p["id"] for p in rig.provider._page_state(rig.user)["players"]] == ["speaker"]
+    with pytest.raises(MusicBuddyError, match="权限"):
+        rig.provider._select_player(rig.user, "bedroom")

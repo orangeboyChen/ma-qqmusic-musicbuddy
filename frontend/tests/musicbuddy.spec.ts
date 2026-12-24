@@ -135,6 +135,27 @@ test("in-app bridge keeps navigation and requests location outside the QQ sandbo
   expect(await original.locator("html").evaluate(() => window.origin)).toBe("null");
 });
 
+test("player picker works as a mobile sheet and switches only the controlled queue", async ({page}) => {
+  await originalFixture(page);
+  await page.setViewportSize({width: 393, height: 852});
+  await page.goto("/");
+  const original = page.frameLocator("#original");
+  const trigger = original.getByRole("button", {name: "切换播放器，当前：客厅 · 小爱音箱"});
+  await trigger.click();
+  const sheet = original.getByRole("dialog", {name: "选择播放器"});
+  await expect(sheet).toBeVisible();
+  await expect(page.getByRole("button", {name: "打开聊天"})).toBeHidden();
+  await expect(page.getByRole("button", {name: "播放列表"})).toBeHidden();
+  await expect(sheet.getByRole("radio", {name: /阳台/})).toBeDisabled();
+  const chosen = page.waitForResponse((response) => response.url().endsWith("/player"));
+  await sheet.getByRole("radio", {name: /卧室/}).click();
+  expect(await (await chosen).json()).toMatchObject({selected_player: "bedroom", queue: {tracks: []}});
+  await expect(sheet).not.toBeVisible();
+  await expect(original.getByRole("button", {name: "切换播放器，当前：卧室 · 小爱音箱"})).toBeVisible();
+  await page.reload();
+  await expect(original.getByRole("button", {name: "切换播放器，当前：卧室 · 小爱音箱"})).toBeVisible();
+});
+
 test("location helper rejects external return addresses and reports denied permission", async ({page}) => {
   await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("https://example.com/"));
   await expect(page.getByRole("button", {name: "允许浏览器获取位置"})).toBeDisabled();
@@ -165,7 +186,7 @@ const fixtureRuntime = `
     if (id !== 24) return;
     window.webpackJsonp.push([[24], {489: (_, exports) => { exports.q = {getUin: () => ""}; }, 491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports, viewRequire) => {
       exports.default = (root) => {
-        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside><div class="ai_radio_top_actions"></div><section class="ai_radio_reason" aria-hidden="false">测试解说</section><div id="story"></div><button id="diary">日记点歌</button>';
+        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside><div class="ai_radio_top_actions"></div><div class="ai_radio_player"><div class="ai_radio_track"><div>测试曲目</div><div class="ai_radio_controls"></div></div></div><section class="ai_radio_reason" aria-hidden="false">测试解说</section><div id="story"></div><button id="diary">日记点歌</button>';
         const [chat, voice, weather, location, play] = root.querySelectorAll('button');
         const form = document.createElement("form");
         form.className = "ai_radio_dialog_input";

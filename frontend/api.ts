@@ -9,7 +9,10 @@ const queue = z.object({
 });
 export type PlayerSnapshot = z.output<typeof queue>;
 
+const player = z.object({id: z.string(), name: z.string(), available: z.boolean(), playing: z.boolean()});
+export type PlayerChoice = z.output<typeof player>;
 const pageState = z.object({
+  players: z.array(player), selected_player: z.nullable(z.string()),
   accounts: z.array(option), enabled: z.optional(z.boolean()),
   voices: z.array(option),
   selected_voice: z.nullable(z.string()),
@@ -81,6 +84,9 @@ export const api = {
   pageUrl,
   load() {
     return request("state", pageState);
+  },
+  selectPlayer(queueId: string) {
+    return request("player", pageState, {queue_id: queueId});
   },
   chat(message: string, accountId: string, newSession: boolean, scene: string, intent: string) {
     return request("chat", reply, {message, account_id: accountId, new_session: newSession, scene, intent, sync_queue: true});

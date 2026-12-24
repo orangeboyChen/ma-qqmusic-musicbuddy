@@ -42,6 +42,58 @@
     #mb-switch:disabled { opacity: .65; }
     #js_app :is(.ai_radio_top_actions,.ai_radio_companion_top_actions) { align-items: center; }
     #js_app:has(#mb-switch[aria-checked="false"]) .ai_radio_dialog_input { opacity: .6; }
+    #mb-player-selector {
+      all: unset; display: inline-flex; align-items: center; gap: 7px; align-self: flex-start;
+      max-width: calc(100% - 20px); margin-top: 10px; padding: 7px 10px;
+      color: #fffd; border: 1px solid #ffffff2e; border-radius: 18px; background: #ffffff09;
+      font: 500 12px/18px "PingFang SC", system-ui, sans-serif; cursor: pointer;
+      -webkit-app-region: no-drag;
+    }
+    #mb-player-selector span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #mb-player-selector svg { flex: none; }
+    #mb-player-selector:hover { background: #ffffff16; }
+    #mb-player-selector:focus-visible { outline: 2px solid #00df95; outline-offset: 3px; }
+    #mb-player-selector:disabled { opacity: .55; }
+    #mb-players {
+      box-sizing: border-box; width: min(390px, calc(100vw - 32px)); max-height: 80dvh;
+      padding: 22px; border: 1px solid #ffffff26; border-radius: 22px;
+      color: #fafafc; background: #24232deF; box-shadow: 0 22px 80px #0007;
+      font-family: "PingFang SC", system-ui, sans-serif; backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+    }
+    #mb-players::backdrop { background: #08071088; backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); }
+    #mb-players header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+    #mb-players h2 { margin: 0; font-size: 18px; font-weight: 650; line-height: 26px; }
+    #mb-players header p { margin: 5px 0 0; color: #ffffff80; font-size: 12px; }
+    #mb-players header button { border: 0; background: #ffffff10; color: #ffffffb3; width: 28px; height: 28px; border-radius: 50%; font-size: 21px; cursor: pointer; }
+    #mb-players .mb-player-options { display: grid; gap: 8px; }
+    #mb-players .mb-player-option {
+      display: flex; align-items: center; gap: 13px; width: 100%; padding: 13px 14px;
+      border: 1px solid transparent; border-radius: 13px; color: #fff; background: #ffffff06;
+      font: inherit; text-align: left; cursor: pointer;
+    }
+    #mb-players .mb-player-option > svg { flex: none; width: 22px; height: 22px; color: #ffffffac; }
+    #mb-players .mb-player-copy { flex: 1; min-width: 0; display: grid; gap: 4px; }
+    #mb-players strong { font-size: 14px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; }
+    #mb-players small { color: #ffffff70; font-size: 11px; }
+    #mb-players .mb-player-check { visibility: hidden; color: #00df95; font-size: 17px; }
+    #mb-players .mb-player-option[aria-checked="true"] { border-color: #00df9555; background: #00df950c; }
+    #mb-players .mb-player-option[aria-checked="true"] .mb-player-check { visibility: visible; }
+    #mb-players .mb-player-option:disabled { opacity: .4; cursor: default; }
+    #mb-players [role="status"] { margin: 12px 0 0; color: #ffffff9c; font-size: 12px; }
+    #mb-players [role="status"]:empty { display: none; }
+    #js_app .ai_radio_companion_player #mb-player-selector { position: absolute; right: 16px; bottom: 14px; max-width: 170px; margin: 0; }
+    @media (max-width: 720px) {
+      #mb-player-selector { display: inline-flex; position: fixed; left: var(--edge); right: auto;
+        bottom: calc(var(--dock) + 70px); z-index: 10; margin: 0; max-width: calc(100vw - 48px);
+        border-color: #ffffff33; background: #17171b80; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
+      body:not([data-panel="player"]) #mb-player-selector { display: none; }
+      #mb-players { position: fixed; inset: auto 0 0; width: 100%; max-width: none; max-height: min(75dvh, 620px);
+        margin: 0; padding: 24px 22px max(26px, env(safe-area-inset-bottom)); border-width: 1px 0 0;
+        border-radius: 26px 26px 0 0; }
+      #mb-players::before { content: ""; display: block; width: 34px; height: 4px; margin: -11px auto 18px; border-radius: 8px; background: #ffffff42; }
+      #mb-players .mb-player-option { padding: 16px 14px; }
+    }
     @media (min-width: 721px) {
       #js_app .ai_radio_page:has(.ai_radio_location_card.is_unauthorized) .ai_radio_reason[aria-hidden="false"] {
         margin-top: 88px;

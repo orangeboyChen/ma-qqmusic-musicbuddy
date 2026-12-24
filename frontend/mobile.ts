@@ -40,6 +40,8 @@ export function mountPhoneControls(frame: HTMLIFrameElement) {
   dim.onclick = close.onclick = dismiss;
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    if (event.data === "mb:players:open") document.body.dataset.playerSheet = "true";
+    if (event.data === "mb:players:closed") delete document.body.dataset.playerSheet;
     if (event.data === "mb:chat") panel("chat");
     if (event.data === "mb:player") panel("player");
     if (event.data === "mb:role") document.body.dataset.role = "true";
@@ -49,7 +51,7 @@ export function mountPhoneControls(frame: HTMLIFrameElement) {
     if (media.matches && event.key === "Escape" && document.body.dataset.panel !== "player") dismiss();
   });
   media.addEventListener("change", () => { panel("player"); });
-  frame.addEventListener("load", () => { panel("player"); });
+  frame.addEventListener("load", () => { delete document.body.dataset.playerSheet; panel("player"); });
   panel("player");
 }
 
@@ -58,7 +60,8 @@ export function bindPhoneView() {
   const origin = "null";
   const show = (view: "chat" | "player") => { window.parent.postMessage("mb:" + view, "*"); };
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
-    if (event.source !== window.parent || event.origin !== origin) return;
+    const maOrigin = document.querySelector<HTMLMetaElement>('meta[name="ma-origin"]')?.content;
+    if (event.source !== window.parent || (event.origin !== origin && event.origin !== maOrigin)) return;
     if (!event.data || typeof event.data !== "object" || !("panel" in event.data)) return;
     const name = event.data.panel;
     if (name !== "queue" && name !== "player" && name !== "chat") return;
@@ -69,7 +72,7 @@ export function bindPhoneView() {
   document.addEventListener("touchstart", (event) => {
     start = undefined;
     if (!phone.matches || event.touches.length !== 1 || !(event.target instanceof Element)) return;
-    if (event.target.closest("input,.ai_radio_settings_popover,.ai_radio_location_card,.ai_radio_companion_role_dialog,.ai_radio_play_progress")) return;
+    if (event.target.closest("input,dialog,#mb-player-selector,.ai_radio_settings_popover,.ai_radio_location_card,.ai_radio_companion_role_dialog,.ai_radio_play_progress")) return;
     start = event.touches[0];
   }, {passive: true});
   document.addEventListener("touchend", (event) => {

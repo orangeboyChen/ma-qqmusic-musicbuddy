@@ -169,6 +169,9 @@ class MusicBuddyProvider(PluginProvider):
         self._stations: dict[str, dict[str, Any]] = dict(
             self.mass.config.get(f"{self._settings_key}/stations", {})
         )
+        self._queue_selections: dict[str, str] = dict(
+            self.mass.config.get(f"{self._settings_key}/players", {})
+        )
         self._pending = self.mass.config.get(f"{self._settings_key}/pending")
         self._timbres: dict[str, list[dict[str, str]]] = {}
         self._text_retry: dict[str, float] = {}
@@ -377,12 +380,32 @@ class MusicBuddyProvider(PluginProvider):
         player_id = self._queue_player_id(queue_id)
         return has_player_access(user, player_id, self.mass.players.get_player(player_id))
 
+    def _visible_queues(self, user: User | None) -> list[PlayerQueue]:
+        return [
+            queue
+            for queue in self.mass.player_queues.all_queues()
+            if self._can_control(user, queue.queue_id)
+        ]
+
+    def _select_player(self, user: User, queue_id: object) -> None:
+        if not isinstance(queue_id, str) or not queue_id or len(queue_id) > 256:
+            raise MusicBuddyError("请选择有效的 MA 播放器。")
+        queue = next((q for q in self._visible_queues(user) if q.queue_id == queue_id), None)
+        if queue is None or not queue.available:
+            raise MusicBuddyError("该播放器不可用或你没有控制权限。")
+        self._queue_selections[user.user_id] = queue_id
+        self.mass.config.set(f"{self._settings_key}/players", self._queue_selections)
+
     def _active_queue(self) -> PlayerQueue | None:
+        user = get_current_user()
         queues = [
             queue
             for queue in self.mass.player_queues.all_queues()
-            if queue.available and self._can_control(get_current_user(), queue.queue_id)
+            if queue.available and self._can_control(user, queue.queue_id)
         ]
+        if user and (selected := getattr(self, "_queue_selections", {}).get(user.user_id)):
+            # An offline/revoked selection must never redirect controls to another room.
+            return next((queue for queue in queues if queue.queue_id == selected), None)
         return (
             next((entry for entry in queues if entry.active), None)
             or next((entry for entry in queues if entry.items), None)
@@ -442,7 +465,20 @@ class MusicBuddyProvider(PluginProvider):
 
     def _page_state(self, user: User) -> dict[str, Any]:
         voices = DEFAULT_VOICES
+        selected = self._active_queue()
         return {
+            "players": [
+                {
+                    "id": queue.queue_id,
+                    "name": queue.display_name,
+                    "available": queue.available,
+                    "playing": queue.state == PlaybackState.PLAYING,
+                }
+                for queue in self._visible_queues(user)
+            ],
+            "selected_player": selected.queue_id
+            if selected
+            else self._queue_selections.get(user.user_id),
             "enabled": self._enabled(user),
             "accounts": [
                 {"id": account.instance_id, "name": account.name}
@@ -528,6 +564,7 @@ class MusicBuddyProvider(PluginProvider):
             return await _json_response(self._page_state(user))
         if request.method != "POST" or path not in {
             "chat",
+            "player",
             "timbres",
             "hints",
             "history",
@@ -549,6 +586,13 @@ class MusicBuddyProvider(PluginProvider):
             raise web.HTTPBadRequest(text="Invalid JSON.") from err
         if not isinstance(data, dict):
             raise web.HTTPBadRequest(text="Expected a JSON object.")
+
+        if path == "player":
+            try:
+                self._select_player(user, data.get("queue_id"))
+                return await _json_response(self._page_state(user))
+            except MusicBuddyError as err:
+                return await _json_response({"error": str(err)}, status=400)
 
         if path == "enabled":
             try:

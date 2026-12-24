@@ -2,6 +2,7 @@
 
 import argparse
 from base64 import b64decode
+from copy import deepcopy
 from time import monotonic
 from types import SimpleNamespace
 
@@ -64,6 +65,24 @@ class FixtureBuddy:
 def preview(monkeypatch):
     """Expose the plugin under a sandboxed provider-page path."""
     rig = make_rig(monkeypatch)
+    main_queue = rig.queues.get("speaker")
+    choices = [main_queue]
+    for queue_id, name, available in (
+        ("bedroom", "卧室 · 小爱音箱", True),
+        ("desktop", "书房 · 桌面音箱", True),
+        ("offline", "阳台 · 音箱", False),
+    ):
+        queue = deepcopy(main_queue)
+        queue.queue_id, queue.display_name, queue.available = queue_id, name, available
+        queue.active, queue.items, queue.current_item = False, 0, None
+        choices.append(queue)
+    main_queue.display_name = "客厅 · 小爱音箱"
+    original_items = rig.queues.items
+    rig.queues.all_queues = lambda: choices
+    rig.queues.get = lambda key: next((queue for queue in choices if queue.queue_id == key), None)
+    rig.queues.items = lambda queue_id, **kwargs: (
+        original_items(queue_id, **kwargs) if queue_id == "speaker" else []
+    )
     rig.account.get_track.side_effect = lambda song_id: SimpleNamespace(
         item_id=song_id, name=f"测试曲目 {song_id}", available=True
     )
@@ -138,6 +157,7 @@ def preview(monkeypatch):
             content_type="text/html",
             text=(
                 '<iframe id="buddy" title="MA MusicBuddy" '
+                'style="position:fixed;inset:0;width:100%;height:100%;border:0" '
                 'src="/assets/musicbuddy/connected.html#' + PAGE + '" '
                 'sandbox="allow-scripts allow-same-origin" allow="geolocation \'self\'"></iframe>'
             ),

@@ -5,6 +5,7 @@ import {api, type Coordinates} from "./api";
 
 const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
+  z.object({action: z.literal("player"), id: z.int(), queueId: z.string()}),
   z.object({action: z.literal("enable"), id: z.int(), enabled: z.boolean()}),
   z.object({action: z.literal("history"), id: z.int()}),
   z.object({action: z.literal("timbres"), id: z.int()}),
@@ -79,9 +80,12 @@ function deviceLocation(): Promise<Coordinates> {
 
 async function dispatch(message: z.output<typeof command>, select: HTMLSelectElement) {
   switch (message.action) {
-    case "state": {
-      const {queue, selected_voice, enabled} = await api.load();
-      return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice};
+    case "state":
+    case "player": {
+      const {queue, selected_voice, enabled, players, selected_player} = message.action === "player"
+        ? await api.selectPlayer(message.queueId) : await api.load();
+      return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice,
+        players, selectedPlayer: selected_player};
     }
     case "enable":
       return api.enable(message.enabled, select.value);

@@ -29,6 +29,7 @@ For an existing development server, point `--dev-providers-dir` at the repositor
 | Setting | Effect |
 | --- | --- |
 | MusicBuddy | Off initially. Enables the companion for the active queue. Turning it off keeps the queue. |
+| Player | Select the MA player next to the original playback controls. Each user’s selection is remembered; unavailable outputs are disabled. Selecting a player changes the controlled queue and does not transfer an existing queue. |
 | Spoken introductions | Mixes commentary into the music stream on the server. |
 | Voice | Choose a voice here or in the original view’s 设置 panel. |
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
