@@ -1,80 +1,76 @@
-# QQ音乐 · 音乐搭子 for Music Assistant
+# QQ Music · MusicBuddy for Music Assistant
 
-This experimental MA plugin uses the connected QQ Music source for chat, recommendations, the companion diary, voice selection and song introductions. The bundled TypeScript bridge loads the original QQ MusicBuddy web view. It requires an MA build with provider pages and QQ Music support.
+[简体中文](./README.zh-CN.md)
 
-## Playback and settings
+MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Supported Sendspin players can mix spoken introductions into playback after you close the page.
 
-Open **Settings → Plugins → QQ音乐 · 音乐搭子**. The plugin exposes four controls.
+This alpha plugin requires a connected QQ Music provider and an account with access to MusicBuddy. It has yet to be listed in the MA community catalog. Use the source installation below to test it.
 
-| Setting | Behavior |
+## Try it in an isolated server
+
+Run these commands from the repository root with Python 3 and Docker. The preparation tool downloads the original QQ web interface for private use and verifies every file against [the pinned SHA-256 hashes](qqmusic_musicbuddy/web/assets.json). Use only assets you have permission to use. If you already have the files, replace the first command with `python3 tools/prepare_view.py --from-directory /path/to/files musicbuddy-view.zip`.
+
+```sh
+python3 tools/prepare_view.py --fetch-public-ui musicbuddy-view.zip
+docker run --rm --name musicbuddy-ma-test \
+  -p 127.0.0.1:18095:8095 \
+  --mount "type=bind,source=$PWD/qqmusic_musicbuddy,target=/providers/qqmusic_musicbuddy,readonly" \
+  --mount "type=bind,source=$PWD/musicbuddy-view.zip,target=/data/musicbuddy-view.zip,readonly" \
+  -e PYTHONDEVMODE=1 \
+  ghcr.io/music-assistant/server:2.11 --dev-providers-dir /providers
+```
+
+Open [Music Assistant](http://127.0.0.1:18095), sign in to **QQ Music** under music sources, then add **QQ音乐 · 音乐搭子** under **Settings → Plugins**. Select a player you can control. Open MusicBuddy under **Extras** and turn on the switch in the upper right. Stop the temporary server with Ctrl+C.
+
+For an existing development server, point `--dev-providers-dir` at the repository root with `PYTHONDEVMODE=1`. Place `musicbuddy-view.zip` in the server’s data directory. The plugin verifies the local archive before loading it into memory. A missing archive or a changed file blocks the view. The compiled bridge ships in the provider folder.
+
+## Settings and playback
+
+| Setting | Effect |
 | --- | --- |
-| 音乐搭子 | Starts off on a fresh installation. Enable it for the current MA queue here or in the upper right of the web view. |
-| 语音播报 | Allows spoken introductions on a playing Sendspin device with native announcement mixing. |
-| 音色 | Picks a QQ voice by name. The web view also loads QQ’s current voice catalog. |
-| 网页控制台 | On by default. Switch it off to deny page requests while leaving the queue listener and spoken introductions available. |
+| MusicBuddy | Off initially. Enables the companion for the active queue. Turning it off keeps the queue. |
+| Spoken introductions | Allows background commentary on Sendspin players with native mixing. |
+| Voice | Choose a voice here or in the original view’s 设置 panel. |
+| Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
+| Narration domains | Advanced allowlist of QQ narration hosts. |
 
-Opening a previous conversation restores QQ history. Chat probes do not send user messages. A new recommendation replaces upcoming items after the player’s committed position. MA retains the current track, its metadata and any audio the device has already committed to. Autoplay can add further tracks. Selecting a title in chat or the diary plays its existing queue entry or asks MA to insert and immediately start the selection. When a title has no ID, the first available exact title match from the source is used.
+Try asking for a recommendation. Check the upcoming items in MA after the reply. The plugin keeps the current track and items the player has already committed to. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
 
-The phone view shows the introduction above the player. Swipe left for chat and right to return. Tap the list icon to open the queue sheet. Tap the date’s weather control to choose a city or grant device location permission.
+On phones, swipe left for chat, swipe right to return and tap the list icon for the queue sheet. Use the weather panel to select a city manually when the MA sandbox blocks device location.
 
-## MA client integration
+## Optional in-app sidebar
 
-The stock MA frontend opens provider pages in a new tab under **Extras**. The optional [MA frontend change](integrations/ma-frontend.patch) adds a dedicated Plugins entry and route at `/#/qqmusic-musicbuddy` on a direct, same-origin connection. The integrated view keeps MA navigation and the player visible. It only loads the fixed local bridge. QQ runs in its own sandbox. The general provider-page sandbox and other plugins are unchanged. Remote and Ingress connections retain MA’s normal external-page behavior. A stock client may still list a disabled console, but the plugin rejects access.
-
-The client change targets [music-assistant/frontend 2.17.412](https://github.com/music-assistant/frontend/tree/2.17.412). It is separate from plugin installation and has not been released by MA. To test it, run the following from this repository, then serve the resulting `music_assistant_frontend` build from your test MA server.
+The standard MA client opens provider pages in a separate tab. The [optional frontend patch](integrations/ma-frontend.patch) targets [MA frontend 2.17.412](https://github.com/music-assistant/frontend/tree/2.17.412). It keeps the player and navigation visible at `/#/qqmusic-musicbuddy` on direct, same-origin connections. Remote and Ingress connections use the standard page. Build from the plugin repository in Bash or Zsh and serve the resulting `music_assistant_frontend` directory from your test MA server.
 
 ```sh
 git clone --depth 1 --branch 2.17.412 https://github.com/music-assistant/frontend.git ../ma-frontend
 git -C ../ma-frontend apply "$PWD/integrations/ma-frontend.patch"
+mkdir -p ../ma-frontend/public/assets/musicbuddy
+cp qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} ../ma-frontend/public/assets/musicbuddy/
 cd ../ma-frontend
 pnpm install --frozen-lockfile
 pnpm build
 ```
 
-## Verify locally without a QQ account
+## Development checks
 
-Install [Bun](https://bun.sh/docs/installation) and [uv](https://docs.astral.sh/uv/getting-started/installation/). The browser test also uses Node.js with Playwright.
+Install Bun 1.3.14, Node.js, Python 3.14 and uv. Run from the repository root.
 
 ```sh
-cd ~/Project/ma-qqmusic-musicbuddy
 bun install --frozen-lockfile
 uv sync --locked
 bun run playwright install chromium --only-shell
 bun run verify
 ```
 
-This runs ESLint and TypeScript checking, rebuilds the browser bundles, and then runs the Python provider and Chromium tests. The browser test checks the direct entry, dark rendering, fixture queue, chat, and voice selection.
+The browser test uses fixture responses and a silent queue. To preview the real interface with fixture data, prepare the archive above and run `MUSICBUDDY_VIEW_DIR="$PWD" bun run preview`. Open [the preview](http://127.0.0.1:8896). CI also checks the [MA community catalog](https://github.com/music-assistant/community-catalog) and boots an isolated server on the 2.11 and nightly channels.
 
-To check the page yourself, run `bun run preview` and open [the local preview](http://127.0.0.1:8896). The preview loads QQ's UI with fixture replies and a fixture MA queue. Check the track list, test the playback buttons, send a message, and choose another voice in **设置**. The fixture player updates its state without audio.
+## Privacy and compatibility
 
-## Verify on a real MA test instance
+MA keeps QQ credentials on the server. Chat text, song identifiers and enabled narration requests go to QQ. Keep temporary provider page URLs private. QQ receives city queries. When needed, [Open-Meteo](https://open-meteo.com/) handles city searches and forecasts. If you grant device location access in a supported browser context, coordinates rounded to two decimal places go to [Nominatim](https://nominatim.openstreetmap.org/) for city lookup and Open-Meteo for weather. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-For a separate test installation with Docker, run from the repository root:
+The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music and Sendspin interfaces. Changes to these interfaces or QQ’s web build may require a plugin update.
 
-```sh
-docker run --rm --name musicbuddy-ma-test \
-  -p 127.0.0.1:18095:8095 \
-  --mount "type=bind,source=$PWD/qqmusic_musicbuddy,target=/providers/qqmusic_musicbuddy,readonly" \
-  -e PYTHONDEVMODE=1 \
-  ghcr.io/music-assistant/server:dev --dev-providers-dir /providers
-```
+## License
 
-Open [the test Music Assistant](http://127.0.0.1:18095). The container binds only to localhost and uses independent temporary server data. For a source install instead, start a current MA server in development mode with `PYTHONDEVMODE=1` and `--dev-providers-dir /absolute/path/to/ma-qqmusic-musicbuddy`. The MA frontend must support provider pages. The browser bundle is already in the checkout, so MA itself needs no Bun installation.
-
-1. In MA, connect the **QQ Music** music source using its normal sign-in and add **QQ音乐 · 音乐搭子** under **Settings → Plugins**.
-2. Select a test player. Open **QQ音乐 · 音乐搭子** and switch it on. Try “我想找适合午休的安静纯音乐，能说说怎么挑吗？” in QQ's input. Expand the progress header when it appears and select a follow-up suggestion. The bridge collects the reply before showing it in QQ's chat panel.
-3. In **设置**, switch to **晋一**, reload the page, and reopen **设置** to check the selection. If MA has an active queue, check that the current song and upcoming tracks match that queue.
-4. Open the original weather panel. Choose your city, or click **使用当前位置** and grant location permission in your browser. Device location uses HTTPS or localhost. The plugin rounds device coordinates to two decimal places before looking up the city and temperature.
-5. Test a song you have access to. Check the MA queue after selecting a title in chat or the diary. Switch off narration and confirm the current track remains selected.
-
-Stop the Docker test instance with `Ctrl-C`. A running MA installation and its settings are separate from this test container.
-
-## Compatibility
-
-The QQ business request shapes were inspected in QQ Music for Mac 11.12.0 build 73289. The original UI bridge targets QQ's public `ai_radio` Webpack release identified by `runtime.d6111369e38e3617f3fc.bundle.js`. It runs QQ's UI in a sandboxed frame and relays chat and timbre requests to the authenticated provider page over a `MessageChannel`. MA keeps the QQ credentials server-side and uses `qqmusic-api-python==0.9.1` for the upstream chat.
-
-The chat requests use the Mac WebView's common parameters (`ct=6`, `cv=111200`, `platform=wk_v17`) on the existing QQ SDK session. The version follows the Mac client's major × 10000 + minor × 100 + patch convention. In a live comparison, the SDK defaults produced an upgrade notice in a successful HTTP response. Changing only `ct` and `cv` restored progress and recommendations for the same prompt. The original UI rendered the reply and follow-up suggestions on a dev MA instance. The provider uses private MA QQ and Sendspin interfaces. Verify their compatibility on each server upgrade.
-
-City weather uses QQ's `GetWeather` when available. Device location uses the browser, with city lookup by [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) through [Nominatim](https://nominatim.org/). Current weather and the fallback for manual city lookup use [Open-Meteo](https://open-meteo.com/).
-
-MA stores session references, per-user voice choices and per-queue settings locally. QQ credentials stay with the connected provider. Keep temporary page URLs private. The plugin sends prompts and song identifiers to QQ and requests QQ-provided speech when enabled. Speech is rendered to a temporary file for the native announcement mixer. Other devices skip narration to avoid interrupting playback. End-to-end audible mixing depends on the player and its active stream.
+The original plugin and bridge code use [Apache-2.0](LICENSE). [Zod](qqmusic_musicbuddy/web/ZOD-LICENSE) retains its own license. QQ’s interface files remain subject to their owners’ terms. Keep the archive out of Git and release packages.

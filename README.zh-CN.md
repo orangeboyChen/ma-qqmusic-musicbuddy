@@ -1,0 +1,76 @@
+# QQ音乐 · 音乐搭子 for Music Assistant
+
+[English](./README.md)
+
+在 Music Assistant（MA）里使用 QQ 音乐原版音乐搭子页面。你可以聊天、让搭子推荐歌曲、选音色、翻看陪伴日记，直接控制当前播放器的队列。在支持原生混音的 Sendspin 播放器上，关掉网页后仍可听到歌曲解说。
+
+插件目前处于 Alpha 阶段，尚未上架 MA 社区目录。测试需要先连接 QQ 音乐音源，账号也需要有音乐搭子的使用权限。
+
+## 用独立的 MA 实例试用
+
+安装 Python 3 和 Docker，在仓库根目录运行下列命令。准备工具会下载 QQ 原版网页资源，逐个核对 [SHA-256 校验值](qqmusic_musicbuddy/web/assets.json)。请只使用你有权使用的资源。如果已有本地文件，第一条命令可以换成 `python3 tools/prepare_view.py --from-directory /原版文件目录 musicbuddy-view.zip`。
+
+```sh
+python3 tools/prepare_view.py --fetch-public-ui musicbuddy-view.zip
+docker run --rm --name musicbuddy-ma-test \
+  -p 127.0.0.1:18095:8095 \
+  --mount "type=bind,source=$PWD/qqmusic_musicbuddy,target=/providers/qqmusic_musicbuddy,readonly" \
+  --mount "type=bind,source=$PWD/musicbuddy-view.zip,target=/data/musicbuddy-view.zip,readonly" \
+  -e PYTHONDEVMODE=1 \
+  ghcr.io/music-assistant/server:2.11 --dev-providers-dir /providers
+```
+
+打开 [本地 MA](http://127.0.0.1:18095)，在音乐源里登录 **QQ 音乐**，到 **设置 → 插件** 添加 **QQ音乐 · 音乐搭子**。选好有控制权限的播放器，从侧栏的 **Extras** 打开搭子，打开右上角开关。按 Ctrl+C 可停止临时服务器。
+
+已有 MA 开发环境时，设置 `PYTHONDEVMODE=1`，将 `--dev-providers-dir` 指向仓库根目录，把 `musicbuddy-view.zip` 放进 MA 数据目录。首次载入页面时会校验全部资源。缺包或校验失败时，页面无法加载。仓库中已包含编译好的桥接脚本。
+
+## 设置和点歌
+
+| 设置 | 作用 |
+| --- | --- |
+| 音乐搭子 | 默认关闭。为当前队列开启搭子，关闭后保留队列。 |
+| 语音播报 | 在支持原生混音的 Sendspin 播放器上后台播报歌曲解说。 |
+| 音色 | 可在这里选择，也可以在原版页面的「设置」里选择。 |
+| 网页控制台 | 默认开启。关闭后拒绝网页请求，后台仍可播报。 |
+| 解说音频域名 | 高级选项，限制允许访问的 QQ 解说音频域名。 |
+
+发消息让搭子推荐歌曲，收到回复后查看 MA 待播列表。推荐会更新后续队列，保留当前曲目和播放器已锁定的歌曲。点击聊天或日记里的歌可以直接播放。已在队列中的歌曲会直接切过去，其他歌曲会插到下一首并立即播放。只有歌名时会选取第一个同名结果，可能匹配到其他版本。
+
+手机上左滑进入聊天，右滑返回，点击列表图标从底部展开待播列表。MA 的沙箱限制设备定位时，可以在天气面板手动选城市。
+
+## 可选的应用内侧栏
+
+MA 官方前端默认在新标签页打开插件。使用 [前端补丁](integrations/ma-frontend.patch) 后，同源直连的 MA 会在 `/#/qqmusic-musicbuddy` 显示搭子，保留导航和播放器。远程连接和 Ingress 仍按 MA 默认方式打开。补丁适配 [MA 前端 2.17.412](https://github.com/music-assistant/frontend/tree/2.17.412)。在插件仓库根目录用 Bash 或 Zsh 执行以下命令，再将构建生成的 `music_assistant_frontend` 目录部署到测试服务器。
+
+```sh
+git clone --depth 1 --branch 2.17.412 https://github.com/music-assistant/frontend.git ../ma-frontend
+git -C ../ma-frontend apply "$PWD/integrations/ma-frontend.patch"
+mkdir -p ../ma-frontend/public/assets/musicbuddy
+cp qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} ../ma-frontend/public/assets/musicbuddy/
+cd ../ma-frontend
+pnpm install --frozen-lockfile
+pnpm build
+```
+
+## 本地验证
+
+安装 Bun 1.3.14、Node.js、Python 3.14 和 uv。在仓库根目录执行以下命令。
+
+```sh
+bun install --frozen-lockfile
+uv sync --locked
+bun run playwright install chromium --only-shell
+bun run verify
+```
+
+浏览器测试使用模拟回复和静音队列。要用测试数据预览原版界面，先按上面的步骤准备好压缩包，再执行 `MUSICBUDDY_VIEW_DIR="$PWD" bun run preview`，打开 [本地预览](http://127.0.0.1:8896)。CI 还会在 2.11 和 nightly 两个版本上执行 [MA 社区目录检查](https://github.com/music-assistant/community-catalog) 并启动独立的 MA 服务。
+
+## 隐私和兼容性
+
+QQ 登录凭据由 MA 服务端保管。聊天内容、曲目 ID 和开启播报后的解说请求会发给 QQ。请妥善保管临时页面链接。城市查询优先使用 QQ，必要时会使用 [Open-Meteo](https://open-meteo.com/) 查询城市和天气。在支持定位的浏览器环境中，授权后插件会将经纬度保留两位小数，交给 [Nominatim](https://nominatim.openstreetmap.org/) 查询城市并交给 Open-Meteo 查询天气。地图数据来自 [OpenStreetMap 贡献者](https://www.openstreetmap.org/copyright)。
+
+桥接代码适配 Mac 版 QQ 音乐 11.12.0（73289）和运行时标识为 `d6111369e38e3617f3fc` 的 QQ `ai_radio` 页面。插件依赖 MA 内部的 QQ 音乐和 Sendspin 接口。接口或原版网页升级后，可能需要更新插件。
+
+## 许可证
+
+本项目自行编写的插件和桥接代码采用 [Apache-2.0](LICENSE)。[Zod](qqmusic_musicbuddy/web/ZOD-LICENSE) 保留原许可证。QQ 原版页面资源遵循权利人的条款，请勿将压缩包提交到仓库或放进发布包。
