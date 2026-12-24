@@ -69,8 +69,8 @@ export const api = {
   load() {
     return request("state", pageState);
   },
-  chat(message: string, accountId: string, newSession = false) {
-    return request("chat", reply, {message, account_id: accountId, new_session: newSession});
+  chat(message: string, accountId: string, newSession: boolean, scene: string) {
+    return request("chat", reply, {message, account_id: accountId, new_session: newSession, scene});
   },
   setVoice(voice: string | null) {
     return request("voice", z.object({voice: z.nullable(z.string())}), {voice});
@@ -80,5 +80,8 @@ export const api = {
   },
   transport(item: string | null, seek: number | null) {
     return request("transport", queue, {item, seek});
+  },
+  companion(operation: string, cursor: string, accountId: string) {
+    return request("companion", z.record(z.string(), z.unknown()), {operation, cursor, account_id: accountId});
   },
 };

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import web
 
-from qqmusic_musicbuddy.client import Narration, Program, Song
+from qqmusic_musicbuddy.client import MusicBuddyError, Narration, Program, Song
 
 from .harness import make_rig
 
@@ -28,7 +28,7 @@ FIXTURE_COVERS = {
 class FixtureBuddy:
     """Return safe, deterministic recommendation fixtures."""
 
-    async def chat(self, session_id, prompt, *, limit):
+    async def chat(self, session_id, prompt, *, limit, scene=""):
         if not session_id:
             return Program("preview-session", (), "你好。说说今天想听的歌。")
         return Program(
@@ -43,6 +43,9 @@ class FixtureBuddy:
 
     async def weather(self, city):
         return {"AreaName": city, "Phenomena": "晴", "Temperature": "18"}
+
+    async def companion(self, operation, cursor):
+        raise MusicBuddyError("预览没有连接 QQ 陪伴资料。")
 
 
 def preview(monkeypatch):

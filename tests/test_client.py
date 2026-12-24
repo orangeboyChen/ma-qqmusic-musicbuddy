@@ -10,6 +10,7 @@ import pytest
 from qqmusic_musicbuddy import client
 from qqmusic_musicbuddy.client import (
     ASSISTANT_MODULE,
+    COMPANION_MODULE,
     NARRATION_MODULE,
     WEATHER_MODULE,
     MusicBuddy,
@@ -87,6 +88,22 @@ async def test_weather_uses_native_city_and_public_fields():
     call = AsyncMock(return_value={"rsp": {**weather, "extra": {}}})
     assert await MusicBuddy(call).weather("北京") == weather
     call.assert_awaited_once_with(WEATHER_MODULE, "GetWeather", {"CityName": "北京"})
+
+
+async def test_scene_hint_and_companion_data_use_the_native_business_fields():
+    call = AsyncMock(return_value={"sessionID": "new", "respMsg": chunk(0, "你好。", True)})
+    await MusicBuddy(call).chat(None, "你好", scene="relax")
+    params = call.await_args.args[2]
+    assert json.loads(params["hintPayload"]) == {
+        "scene_mode": "relax",
+        "userMsgClientKey": params["userMsgClientKey"],
+    }
+    call.reset_mock(return_value=True)
+    call.return_value = {"rsp": {"stories": []}}
+    assert await MusicBuddy(call).companion("story", "next") == {"stories": []}
+    call.assert_awaited_once_with(
+        COMPANION_MODULE, "GetCompanionStory", {"cursor": "next", "count": 10}
+    )
 
 
 async def test_poll_cursor_only_advances_after_new_data(monkeypatch):

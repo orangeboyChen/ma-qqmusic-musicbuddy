@@ -275,6 +275,7 @@ class MusicBuddyProvider(PluginProvider):
             "voice",
             "weather",
             "transport",
+            "companion",
         }:
             raise web.HTTPNotFound
         if request.content_type != "application/json":
@@ -304,6 +305,17 @@ class MusicBuddyProvider(PluginProvider):
                 account = self._account(user, data.get("account_id"))
                 weather = await self._weather(account, data)
                 return web.json_response(weather)
+            except MusicBuddyError as err:
+                return web.json_response({"error": str(err)}, status=400)
+
+        if path == "companion":
+            operation, cursor = data.get("operation"), data.get("cursor", "")
+            if not isinstance(operation, str) or not isinstance(cursor, str) or len(cursor) > 512:
+                raise web.HTTPBadRequest(text="Invalid companion request.")
+            try:
+                account = self._account(user, data.get("account_id"))
+                response = await build_client(account).companion(operation, cursor)
+                return web.json_response(response)
             except MusicBuddyError as err:
                 return web.json_response({"error": str(err)}, status=400)
 
@@ -404,10 +416,14 @@ class MusicBuddyProvider(PluginProvider):
             else None
         )
 
+        scene = data.get("scene", "")
+        if not isinstance(scene, str):
+            raise MusicBuddyError("Invalid scene")
         program = await build_client(account).chat(
             prior.session_id if prior else None,
             message.strip(),
             limit=MAX_TRACKS,
+            scene=scene,
         )
         conversation.account_id = account.instance_id
         conversation.program = program

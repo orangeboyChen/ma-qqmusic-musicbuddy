@@ -16,10 +16,12 @@ from uuid import uuid4
 ASSISTANT_MODULE = "music.aiAssistant.AiAssistantCtrlCenter"
 NARRATION_MODULE = "music.modio.ModioSong"
 WEATHER_MODULE = "music.modio.ModioWeather"
+COMPANION_MODULE = "music.modio.ModioCompanion"
 MUSIC_CONTENT = re.compile(r'<music-content\b[^>]*\bdata="([^"]*)"[^>]*/>')
 MAX_POLL_SECONDS = 30
 POLL_INTERVAL = 0.5
 MAX_TRACKS = 8
+SCENES = frozenset({"work", "relax", "sleep", "exercise", "travel"})
 
 Call = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -110,6 +112,7 @@ class MusicBuddy:
         *,
         current_song_id: int = 0,
         limit: int = 2,
+        scene: str = "",
     ) -> Program:
         """Send a turn and consume its chunks in order."""
         if not prompt.strip():
@@ -118,10 +121,16 @@ class MusicBuddy:
             raise MusicBuddyError(f"Use 1 to {MAX_TRACKS} tracks and a nonnegative song ID")
         try:
             async with asyncio.timeout(MAX_POLL_SECONDS):
+                client_key = str(uuid4())
+                hint_payload = (
+                    json.dumps({"scene_mode": scene, "userMsgClientKey": client_key})
+                    if scene in SCENES
+                    else ""
+                )
                 params = {
                     "userMsgText": prompt,
-                    "userMsgClientKey": str(uuid4()),
-                    "hintPayload": "",
+                    "userMsgClientKey": client_key,
+                    "hintPayload": hint_payload,
                     "clientState": {"currentSongID": current_song_id},
                 }
                 if session_id:
@@ -200,6 +209,24 @@ class MusicBuddy:
         payload = _object(response.get("rsp", response), "weather data")
         fields = ("AreaName", "Phenomena", "Temperature", "PhenomenaIcon")
         return {key: payload[key] for key in fields if isinstance(payload.get(key), str)}
+
+    async def companion(self, operation: str, cursor: str = "") -> dict[str, Any]:
+        """Read the companion configuration and diary using the connected QQ source."""
+        operations = {
+            "config": ("GetCompanionConfig", {"configVersion": ""}),
+            "songs": ("GetCompanionSongHistory", {"count": 30}),
+            "story": ("GetCompanionStory", {"cursor": cursor, "count": 10}),
+        }
+        if operation not in operations:
+            raise MusicBuddyError("Unknown companion operation")
+        method, params = operations[operation]
+        try:
+            async with asyncio.timeout(10):
+                response = await self._call(COMPANION_MODULE, method, params)
+        except TimeoutError as err:
+            raise MusicBuddyError("陪伴内容请求超时。") from err
+        _check_code(response, "code", "companion")
+        return _object(response.get("rsp", response), "companion data")
 
     async def narration(self, session_id: str, song_id: int, timbre_id: str) -> Narration:
         """Resolve existing QQ narration for one MusicBuddy recommendation."""

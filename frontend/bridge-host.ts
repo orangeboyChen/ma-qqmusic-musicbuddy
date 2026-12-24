@@ -5,10 +5,11 @@ import {api, type Coordinates} from "./api";
 const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
   z.object({action: z.literal("queue"), id: z.int()}),
-  z.object({action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean()}),
+  z.object({action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean(), scene: z.string()}),
   z.object({action: z.literal("voice"), id: z.int(), voice: z.nullable(z.string())}),
   z.object({action: z.literal("weather"), id: z.int(), city: z.string()}),
   z.object({action: z.literal("transport"), id: z.int(), item: z.nullable(z.string()), seek: z.nullable(z.number())}),
+  z.object({action: z.literal("companion"), id: z.int(), operation: z.enum(["config", "songs", "story"]), cursor: z.string()}),
 ]);
 
 const frame = document.querySelector("#original");
@@ -46,7 +47,7 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
     case "chat": {
       const text = message.text.trim();
       if (!text || text.length > 1000 || !select.value) throw new Error("请选择已连接的 QQ 音乐账号并输入消息。");
-      return api.chat(text, select.value, message.newSession);
+      return api.chat(text, select.value, message.newSession, message.scene);
     }
     case "voice":
       return api.setVoice(message.voice);
@@ -54,6 +55,8 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
       return api.weather(message.city, select.value, message.city ? undefined : await deviceLocation());
     case "transport":
       return api.transport(message.item, message.seek);
+    case "companion":
+      return api.companion(message.operation, message.cursor, select.value);
   }
 }
 
@@ -88,7 +91,7 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
           port1.postMessage({id, value});
         } catch (error) {
           const message = error instanceof Error ? error.message : "暂时无法完成请求。";
-          report(message);
+          if (result.data.action !== "companion" || result.data.operation !== "config") report(message);
           port1.postMessage({id, error: message});
         }
       };

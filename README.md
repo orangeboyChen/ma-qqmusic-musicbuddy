@@ -2,6 +2,8 @@
 
 Experimental Music Assistant integration for QQ Music MusicBuddy. Open **Extras → QQ Music MusicBuddy** to use QQ's original interface with the QQ Music source connected to MA. The original chat displays MusicBuddy's replies and any track cards returned by QQ. Choose **鹿鸣** or **晋一** directly in QQ's **设置**. The selection persists across page reloads while the plugin is running. The player and upcoming tracks display metadata from the current MA queue, and the background follows the current cover.
 
+The scene picker sends the original scene setting with chat requests. The original companion-role and diary panels read the connected QQ account's data and report service errors when the corresponding operations are unavailable. If QQ reports that the current recommendation feature is unavailable, MusicBuddy displays the service notice in chat and leaves the MA queue unchanged.
+
 The original view uses the adapter's text chat and voice selection handlers. Playback controls delegate to MA when an available player has an existing queue of local-library tracks. The bridge reads queue items and progress without opening audio streams itself. Spoken output and adding QQ's recommendations to the queue from the original view are pending.
 
 ## Verify locally without a QQ account

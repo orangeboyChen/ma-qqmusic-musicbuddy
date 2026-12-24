@@ -3,9 +3,10 @@ import type {PlayerSnapshot, Weather} from "./api";
 
 type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {turn: string; reply: string; songs: Array<{id: number; title: string}>};
-type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean} |
+type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean; scene: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
-  {action: "transport"; item: string | null; seek: number | null};
+  {action: "transport"; item: string | null; seek: number | null} |
+  {action: "companion"; operation: "config" | "songs" | "story"; cursor: string};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
 type StateListener = (data: object) => void;
@@ -26,6 +27,7 @@ const qq = window as unknown as QQWindow;
 const entry = "https://y.qq.com/n3/wk_v20/entry/";
 const react = "https://y.qq.com/lib/commercial/h5/";
 const assistant = "music.aiAssistant.AiAssistantCtrlCenter";
+const companionModule = "music.modio.ModioCompanion";
 const entryId = "ma-musicbuddy-bridge";
 const musicBuddyChunks = [0, 1, 2, 3, 4, 5, 6, 7, 24];
 const maQueueSongType = -1;
@@ -98,8 +100,11 @@ function loadScript(url: string): Promise<void> {
 
 function originalReply(result: Reply) {
   if (!result.songs.length) {
-    if (/(找到|挑选|推荐).{0,24}(歌曲|音乐|曲目)|请升级至最新版QQ音乐/.test(result.reply)) {
-      return `${result.reply}\n\n本轮未收到可显示的曲目。`;
+    if (/当前功能暂不可用.{0,8}请升级至最新版QQ音乐/.test(result.reply)) {
+      return "QQ 音乐暂未提供选歌结果。服务端提示“当前功能暂不可用，请升级至最新版本 QQ 音乐”。";
+    }
+    if (/^(根据你的喜好，我找到了以下歌曲|已为你精心挑选一批歌曲|为你找到一些超赞的音乐)[，,][^\n]*$/.test(result.reply.trim())) {
+      return "QQ 音乐搭子没有返回曲目，这次没有歌曲可加入待播列表。";
     }
     return result.reply;
   }
@@ -109,12 +114,26 @@ function originalReply(result: Reply) {
   return `${result.reply}\n<music-content data="${data}"/>`;
 }
 
+function originalScene(hint: unknown, fallback: string) {
+  if (typeof hint === "string" && hint) {
+    try {
+      const value: unknown = JSON.parse(hint);
+      if (value && typeof value === "object" && "scene_mode" in value && typeof value.scene_mode === "string") {
+        return value.scene_mode;
+      }
+    } catch { /* The original view also supplies plain hints. */ }
+  }
+  return fallback;
+}
+
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
+  let scene = "";
   async function service({module, method, param = {}}: ServiceCall) {
     if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
       try {
         const result = await send<Reply>({
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
+          scene: originalScene(param.hintPayload, scene),
         });
         return {
           code: 0,
@@ -138,6 +157,22 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     }
     if (module === "music.modio.ModioTTS" && method === "GetTimbreList") {
       return {code: 0, data: {timbres: []}};
+    }
+    if (module === companionModule) {
+      const operation = method === "GetCompanionConfig" ? "config" : method === "GetCompanionSongHistory" ? "songs" :
+        method === "GetCompanionStory" ? "story" : undefined;
+      if (operation) {
+        try {
+          const data = await send<Record<string, unknown>>({
+            action: "companion", operation, cursor: typeof param.cursor === "string" ? param.cursor : "",
+          });
+          if (operation === "config") delete document.body.dataset.rolesUnavailable;
+          return {code: 0, data};
+        } catch (error) {
+          if (operation === "config") document.body.dataset.rolesUnavailable = "true";
+          return {code: -1, msg: error instanceof Error ? error.message : "陪伴内容暂不可用。"};
+        }
+      }
     }
     if (module === "tme_di.abtest.MusicABTest" && method === "get_strategy" && param.businessId === 10) {
       return {code: 0, data: {m_strategy: {AIDJvoice: {params: {voice_id: state.selectedVoice ?? ""}}}}};
@@ -194,6 +229,10 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
 
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
+    if (params.cmd === 2 && params.scene && typeof params.scene === "object" && "scene_mode" in params.scene) {
+      const mode = params.scene.scene_mode;
+      if (typeof mode === "string") scene = mode;
+    }
     if (params.cmd === 3) {
       queueMicrotask(() => callback?.({
         ...playerState(), setting: {guest_voice_enabled: state.selectedVoice ? 1 : 0},
@@ -262,6 +301,19 @@ async function mount(root: HTMLElement) {
         const player = exports.a as NativeEvents;
         player.onAIRadioUpdate = bridge.subscribe;
         player.offAIRadioUpdate = bridge.unsubscribe;
+      };
+    }
+    const originalView = modules[623];
+    if (originalView) {
+      modules[623] = (module, exports, require) => {
+        // Advertise the implemented host callbacks to this view. Upstream requests keep MA's QQ client.
+        const viewDependencies = new Proxy(require, {
+          apply(load, _receiver, args: [number]) {
+            const dependency = load(args[0]);
+            return args[0] === 494 ? {...dependency, e: true} : dependency;
+          },
+        });
+        originalView(module, exports, viewDependencies);
       };
     }
     // Register QQ's modules without launching the unrelated WebView routes.
