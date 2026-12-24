@@ -1,4 +1,14 @@
-import {expect, test} from "@playwright/test";
+import {expect, test, type Page} from "@playwright/test";
+
+async function originalFixture(page: Page) {
+  await page.route("**/frame", async (route) => {
+    const assets = await page.request.get("/provider_page/local-preview/bridge-frame.js");
+    const style = await page.request.get("/provider_page/local-preview/frame.html");
+    const view = (await style.text()).replace("__NONCE__", "testnonce").replace("<!-- local scripts -->",
+      '<script nonce="testnonce">' + fixtureRuntime + "\n" + (await assets.text()) + '</script>');
+    await route.fulfill({contentType: "text/plain", body:view,headers: {"Access-Control-Allow-Origin":"*"}});
+  });
+}
 
 test.beforeEach(async ({request}) => {
   expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
@@ -22,13 +32,7 @@ for (const [code, expected] of [
 test("shows the original view with its queue, chat, voice and device location", async ({page, context}) => {
   await context.grantPermissions(["geolocation"], {origin: "http://127.0.0.1:8896"});
   await context.setGeolocation({latitude: 39.9075, longitude: 116.3972});
-  await page.route("**/frame", async (route) => {
-    const assets = await page.request.get("/provider_page/local-preview/bridge-frame.js");
-    const style = await page.request.get("/provider_page/local-preview/frame.html");
-    const view = (await style.text()).replace("__NONCE__", "testnonce").replace("<!-- local scripts -->",
-      '<script nonce="testnonce">' + fixtureRuntime + "\n" + (await assets.text()) + '</script>');
-    await route.fulfill({contentType: "text/plain", body:view,headers: {"Access-Control-Allow-Origin":"*"}});
-  });
+  await originalFixture(page);
   await page.emulateMedia({colorScheme: "light"});
   await page.goto("/");
   await expect(page).toHaveURL(/\/provider_page\/local-preview\/$/);
@@ -113,6 +117,22 @@ test("shows the original view with its queue, chat, voice and device location", 
     await route.fulfill({response, json: state});
   });
   await expect(frame.locator("body")).toHaveCSS("--current-cover", /\/imageproxy\/next-cover/, {timeout: 9000});
+});
+
+test("in-app bridge keeps navigation and requests location outside the QQ sandbox", async ({page, context}) => {
+  await context.grantPermissions(["geolocation"], {origin: "http://127.0.0.1:8896"});
+  await context.setGeolocation({latitude: 22.543, longitude: 114.058});
+  await originalFixture(page);
+  await page.goto("/in-app");
+  const host = page.frameLocator("#buddy");
+  const original = host.frameLocator("#original");
+  await expect(original.getByRole("button", {name: "使用当前位置"})).toBeVisible();
+  const located = page.waitForRequest((request) => request.url().endsWith("/weather"));
+  await original.getByRole("button", {name: "使用当前位置"}).click();
+  expect((await located).postDataJSON()).toMatchObject({latitude: 22.54, longitude: 114.06});
+  await expect(page).toHaveURL(/\/in-app$/);
+  expect(context.pages()).toHaveLength(1);
+  expect(await original.locator("html").evaluate(() => window.origin)).toBe("null");
 });
 
 test("location helper rejects external return addresses and reports denied permission", async ({page}) => {

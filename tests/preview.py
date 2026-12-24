@@ -133,6 +133,25 @@ def preview(monkeypatch):
             return web.Response(text=(rig.module.WEB_DIR / name).read_text(encoding="utf-8"))
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
+    async def in_app(_request):
+        return web.Response(
+            content_type="text/html",
+            text=(
+                '<iframe id="buddy" title="MA MusicBuddy" '
+                'src="/assets/musicbuddy/connected.html#' + PAGE + '" '
+                'sandbox="allow-scripts allow-same-origin" allow="geolocation \'self\'"></iframe>'
+            ),
+        )
+
+    async def trusted(request):
+        name = request.match_info["asset"]
+        if name not in {"connected.html", "bridge-host.js"}:
+            raise web.HTTPNotFound
+        return web.Response(
+            text=(rig.module.WEB_DIR / name).read_text(),
+            content_type="text/html" if name.endswith(".html") else "application/javascript",
+        )
+
     async def cover(request):
         asset = FIXTURE_COVERS.get(request.match_info["asset"])
         if asset is None:
@@ -146,6 +165,8 @@ def preview(monkeypatch):
     rig.provider.mass.storage_path = environ.get("MUSICBUDDY_VIEW_DIR", "/nonexistent")
     app.router.add_get("/musicbuddy/location/", rig.provider._location_page)
     app.router.add_get("/musicbuddy/location/location.js", rig.provider._location_page)
+    app.router.add_get("/in-app", in_app)
+    app.router.add_get("/assets/musicbuddy/{asset}", trusted)
     app.router.add_get("/", home)
     app.router.add_get("/imageproxy/{asset}", cover)
     app.router.add_route("*", PAGE + "{tail:.*}", page)
