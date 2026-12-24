@@ -1,0 +1,17 @@
+{
+  "type": "plugin",
+  "domain": "qqmusic_musicbuddy",
+  "stage": "alpha",
+  "name": "QQ Music MusicBuddy",
+  "description": "Queue songs and original narration from QQ Music MusicBuddy.",
+  "codeowners": ["@orangeboyChen"],
+  "requirements": ["qqmusic-api-python==0.9.1"],
+  "documentation": "https://github.com/orangeboyChen/ma-qqmusic-musicbuddy",
+  "multi_instance": false,
+  "depends_on": "qqmusic",
+  "page": {
+    "label": "QQ Music MusicBuddy",
+    "scope": "queues.control",
+    "icon": "mdi-message-text-outline"
+  }
+}

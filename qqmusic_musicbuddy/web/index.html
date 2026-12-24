@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+  <title>QQ 音乐搭子</title>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>QQ 音乐搭子</h1>
+      <button id="reset" class="quiet" type="button" disabled>新对话</button>
+    </header>
+    <div class="panes">
+      <section class="chat" aria-label="聊天">
+        <ol id="messages" aria-live="polite" aria-label="聊天记录"></ol>
+        <form id="chat-form">
+          <label class="sr-only" for="message">想听什么？</label>
+          <input id="message" maxlength="1000" placeholder="和我说说今天想听什么？" required>
+          <button id="send" type="submit" disabled>发送</button>
+        </form>
+      </section>
+      <aside aria-label="播放设置">
+        <div id="account-field" hidden>
+          <label for="account">QQ 音乐账号</label>
+          <select id="account"></select>
+        </div>
+        <label for="voice">语音音色</label>
+        <select id="voice"></select>
+        <p id="voice-hint" hidden>在 MA 的插件设置中添加 QQ 音乐原版音色 ID。</p>
+        <label for="player">播放设备</label>
+        <select id="player"></select>
+        <section id="recommendations" hidden aria-label="最新推荐">
+          <h2>最新推荐</h2>
+          <ol id="songs"></ol>
+          <button id="queue" type="button" disabled>加入下一首</button>
+        </section>
+      </aside>
+    </div>
+    <p id="status" role="status">正在连接 Music Assistant…</p>
+  </main>
+</body>
+</html>

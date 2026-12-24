@@ -1,0 +1,205 @@
+"""QQ Music's MusicBuddy program and narration protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from time import monotonic
+from typing import Any
+from uuid import uuid4
+
+ASSISTANT_MODULE = "music.aiAssistant.AiAssistantCtrlCenter"
+NARRATION_MODULE = "music.modio.ModioSong"
+MUSIC_CONTENT = re.compile(r'<music-content\b[^>]*\bdata="([^"]*)"[^>]*/>')
+MAX_POLL_SECONDS = 30
+POLL_INTERVAL = 0.5
+MAX_TRACKS = 8
+
+Call = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+class MusicBuddyError(Exception):
+    """MusicBuddy refused the operation or returned an unusable response."""
+
+
+@dataclass(frozen=True)
+class Song:
+    """A catalog reference returned by MusicBuddy."""
+
+    id: int
+    title: str
+
+
+@dataclass(frozen=True)
+class Program:
+    """Songs and reply text from one MusicBuddy turn."""
+
+    session_id: str
+    songs: tuple[Song, ...]
+    reply: str
+
+
+@dataclass(frozen=True)
+class Narration:
+    """The native voice segments in playback order and their expiry."""
+
+    text: str
+    urls: tuple[str, ...]
+    expires_at: float
+
+
+def _object(value: object, field: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise MusicBuddyError(f"Invalid MusicBuddy {field}")
+    return value
+
+
+def _check_code(payload: dict[str, Any], key: str, operation: str) -> None:
+    code = payload.get(key, 0)
+    if type(code) is not int:
+        raise MusicBuddyError(f"Invalid MusicBuddy {operation} result code")
+    if code != 0:
+        raise MusicBuddyError(f"MusicBuddy {operation} failed (code {code})")
+
+
+def _song_marker(encoded: str) -> tuple[Song, ...]:
+    try:
+        result = json.loads(base64.b64decode(encoded, validate=True))
+    except (binascii.Error, ValueError) as err:
+        raise MusicBuddyError("MusicBuddy returned a malformed song marker") from err
+    items = _object(result, "song marker").get("items")
+    if not isinstance(items, list):
+        raise MusicBuddyError("MusicBuddy song marker is missing its item list")
+    songs: list[Song] = []
+    for value in items:
+        item = _object(value, "song entry")
+        song_id = item.get("ID")
+        if (type(song_id) is int and song_id > 0) or (
+            isinstance(song_id, str)
+            and song_id.isascii()
+            and song_id.isdecimal()
+            and len(song_id) <= 19
+            and int(song_id) > 0
+        ):
+            title = item.get("mainText")
+            songs.append(Song(int(song_id), title if isinstance(title, str) else ""))
+    return tuple(songs)
+
+
+class MusicBuddy:
+    """Run MusicBuddy's normal business operations on a supplied QQ client."""
+
+    def __init__(self, call: Call) -> None:
+        self._call = call
+
+    async def chat(
+        self,
+        session_id: str | None,
+        prompt: str,
+        *,
+        current_song_id: int = 0,
+        limit: int = 2,
+    ) -> Program:
+        """Send a turn and consume its chunks in order."""
+        if not prompt.strip():
+            raise MusicBuddyError("Enter a message for MusicBuddy")
+        if not 1 <= limit <= MAX_TRACKS or current_song_id < 0:
+            raise MusicBuddyError(f"Use 1 to {MAX_TRACKS} tracks and a nonnegative song ID")
+        try:
+            async with asyncio.timeout(MAX_POLL_SECONDS):
+                params = {
+                    "userMsgText": prompt,
+                    "userMsgClientKey": str(uuid4()),
+                    "currentSongID": current_song_id,
+                    "clientState": "{}",
+                }
+                if session_id:
+                    params["sessionID"] = session_id
+                response = await self._call(ASSISTANT_MODULE, "AiAssist", params)
+                _check_code(response, "retCode", "request")
+                message = _object(response.get("respMsg"), "reply")
+                message_id = message.get("msgId")
+                if not isinstance(message_id, str) or not message_id:
+                    raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
+                songs, reply = await self._poll(message_id)
+        except TimeoutError as err:
+            raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
+
+        returned_session = response.get("sessionID", session_id)
+        if not isinstance(returned_session, str) or not returned_session:
+            raise MusicBuddyError("MusicBuddy did not return a usable session ID")
+        return Program(returned_session, songs[:limit], reply)
+
+    async def _poll(self, message_id: str) -> tuple[tuple[Song, ...], str]:
+        cursor = 0
+        seen_index = -1
+        fragments: list[str] = []
+        while True:
+            response = await self._call(
+                ASSISTANT_MODULE,
+                "PollMessageChunk",
+                {"msgID": message_id, "lastChunkIdx": cursor, "abortReason": 0, "appEntrance": 0},
+            )
+            _check_code(response, "retCode", "poll")
+            messages = response.get("respMsg", [])
+            if not isinstance(messages, list):
+                raise MusicBuddyError("MusicBuddy returned an invalid chunk list")
+            for raw_chunk in messages:
+                chunk = _object(raw_chunk, "chunk")
+                index = chunk.get("chunkIdx")
+                text = chunk.get("text", "")
+                final = chunk.get("isLastChunk", False)
+                if (
+                    type(index) is not int
+                    or index < 0
+                    or not isinstance(text, str)
+                    or final not in (0, 1)
+                ):
+                    raise MusicBuddyError("MusicBuddy returned invalid chunk metadata")
+                if index > seen_index:
+                    fragments.append(text)
+                    seen_index = cursor = index
+                if final and index >= cursor:
+                    return _parse_reply("".join(fragments))
+            await asyncio.sleep(POLL_INTERVAL)
+
+    async def narration(self, session_id: str, song_id: int, timbre_id: str) -> Narration:
+        """Resolve existing QQ narration for one MusicBuddy recommendation."""
+        try:
+            async with asyncio.timeout(MAX_POLL_SECONDS):
+                response = await self._call(
+                    NARRATION_MODULE,
+                    "GetSongTTS",
+                    {"session_id": session_id, "songid": song_id, "timbre_id": timbre_id},
+                )
+        except TimeoutError as err:
+            raise MusicBuddyError("MusicBuddy narration timed out") from err
+
+        _check_code(response, "code", "narration")
+        payload = _object(response["data"], "narration data") if "data" in response else response
+        _check_code(payload, "code", "narration")
+        voices = payload.get("voices", [])
+        ttl = payload.get("url_ttl", 0)
+        text = payload.get("text", "")
+        if (
+            not isinstance(text, str)
+            or not isinstance(voices, list)
+            or not all(isinstance(voice, str) and voice for voice in voices)
+            or type(ttl) is not int
+            or ttl < 0
+        ):
+            raise MusicBuddyError("MusicBuddy returned invalid narration data")
+        return Narration(text, tuple(voices) if ttl > 0 else (), monotonic() + ttl)
+
+
+def _parse_reply(text: str) -> tuple[tuple[Song, ...], str]:
+    songs: dict[int, Song] = {}
+    for marker in MUSIC_CONTENT.finditer(text):
+        for song in _song_marker(marker[1]):
+            songs.setdefault(song.id, song)
+    return tuple(songs.values()), MUSIC_CONTENT.sub("", text).strip()

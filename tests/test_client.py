@@ -1,0 +1,146 @@
+"""Use synthetic CGI replies to verify the native MusicBuddy protocol."""
+
+import base64
+import json
+from time import monotonic
+from unittest.mock import AsyncMock
+
+import pytest
+
+from qqmusic_musicbuddy import client
+from qqmusic_musicbuddy.client import (
+    ASSISTANT_MODULE,
+    NARRATION_MODULE,
+    MusicBuddy,
+    MusicBuddyError,
+)
+
+
+def marker(*songs):
+    items = [{"ID": song_id, "mainText": title, "ppurl": "unused"} for song_id, title in songs]
+    encoded = base64.b64encode(json.dumps({"items": items}).encode()).decode()
+    return f'<music-content data="{encoded}"/>'
+
+
+def chunk(index, text, final=False):
+    return {"chunkIdx": index, "text": text, "isLastChunk": final}
+
+
+async def test_chat_resumes_native_session_and_parses_split_recommendations(monkeypatch):
+    monkeypatch.setattr(client, "POLL_INTERVAL", 0)
+    tag = marker((14, "First"), ("19", "Second"), (14, "Repeated"))
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "server-session", "respMsg": {"msgId": "reply"}},
+            {"respMsg": [chunk(0, "可以试试" + tag[:30])]},
+            {
+                "respMsg": [
+                    chunk(0, "duplicate"),
+                    chunk(1, tag[30:] + "。", True),
+                ]
+            },
+        ]
+    )
+    program = await MusicBuddy(call).chat("prior-session", "想听点安静的歌", current_song_id=13)
+    assert program.session_id == "server-session"
+    assert program.reply == "可以试试。"
+    assert [(song.id, song.title) for song in program.songs] == [(14, "First"), (19, "Second")]
+    module, method, params = call.await_args_list[0].args
+    assert (module, method) == (ASSISTANT_MODULE, "AiAssist")
+    assert params["sessionID"] == "prior-session"
+    assert params["currentSongID"] == 13
+    assert params["userMsgClientKey"]
+    assert call.await_args.args[2]["lastChunkIdx"] == 0
+
+
+async def test_new_conversation_can_chat_without_recommending_any_songs():
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "new", "respMsg": {"msgId": "message"}},
+            {"respMsg": [chunk(1, "午安。", True)]},
+        ]
+    )
+    program = await MusicBuddy(call).chat(None, "你好")
+    assert "sessionID" not in call.await_args_list[0].args[2]
+    assert program.session_id == "new"
+    assert program.reply == "午安。"
+    assert program.songs == ()
+
+
+async def test_poll_cursor_only_advances_after_new_data(monkeypatch):
+    monkeypatch.setattr(client, "POLL_INTERVAL", 0)
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "session", "respMsg": {"msgId": "message"}},
+            {"respMsg": []},
+            {"respMsg": [chunk(1, "First")]},
+            {"respMsg": [chunk(1, "Duplicate"), chunk(2, " second", True)]},
+        ]
+    )
+    program = await MusicBuddy(call).chat("session", "Continue")
+    assert program.reply == "First second"
+    assert [entry.args[2]["lastChunkIdx"] for entry in call.await_args_list[1:]] == [0, 0, 1]
+
+
+async def test_voice_request_uses_original_string_id_and_keeps_clip_order():
+    call = AsyncMock(
+        return_value={
+            "code": 0,
+            "data": {
+                "voices": ["https://voice.example/s1", "https://voice.example/s2"],
+                "text": "介绍",
+                "url_ttl": 120,
+            },
+        }
+    )
+    before = monotonic()
+    result = await MusicBuddy(call).narration("session", 123, "qq_voice_fixture")
+    call.assert_awaited_once_with(
+        NARRATION_MODULE,
+        "GetSongTTS",
+        {"session_id": "session", "songid": 123, "timbre_id": "qq_voice_fixture"},
+    )
+    assert result.text == "介绍"
+    assert result.urls == ("https://voice.example/s1", "https://voice.example/s2")
+    assert before + 120 <= result.expires_at <= monotonic() + 120
+
+
+@pytest.mark.parametrize("ttl", [0, None])
+async def test_no_playable_narration_without_positive_expiry(ttl):
+    call = AsyncMock(
+        return_value={
+            "voices": ["https://voice.example/s1"],
+            **({"url_ttl": ttl} if ttl is not None else {}),
+        }
+    )
+    assert (await MusicBuddy(call).narration("session", 123, "voice")).urls == ()
+
+
+async def test_business_error_is_not_retried_or_leaked():
+    call = AsyncMock(return_value={"retCode": 403, "retMsg": "sensitive detail"})
+    with pytest.raises(MusicBuddyError, match="code 403"):
+        await MusicBuddy(call).chat("session", "Test")
+    assert call.await_count == 1
+
+
+async def test_bad_song_marker_fails_without_using_its_contents():
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "session", "respMsg": {"msgId": "message"}},
+            {"respMsg": [chunk(1, '<music-content data="%%"/>', True)]},
+        ]
+    )
+    with pytest.raises(MusicBuddyError, match="malformed song marker"):
+        await MusicBuddy(call).chat("session", "Recommend")
+
+
+async def test_poll_timeout(monkeypatch):
+    monkeypatch.setattr(client, "MAX_POLL_SECONDS", 0.01)
+    call = AsyncMock(
+        side_effect=[
+            {"sessionID": "session", "respMsg": {"msgId": "message"}},
+            {"respMsg": []},
+        ]
+    )
+    with pytest.raises(MusicBuddyError, match="in time"):
+        await MusicBuddy(call).chat("session", "Test")

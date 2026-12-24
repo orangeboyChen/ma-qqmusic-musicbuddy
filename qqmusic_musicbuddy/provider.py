@@ -1,0 +1,351 @@
+"""Serve the MusicBuddy page and add its recommendations to Music Assistant."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import monotonic
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from aiohttp import web
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.qqmusic import QQMusicProvider
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    ContentType,
+    MediaType,
+    QueueOption,
+    StreamType,
+)
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.media_items import AudioFormat, ProviderMapping, SoundEffect, Track
+from music_assistant_models.streamdetails import StreamDetails
+from qqmusic_api.core.request import CgiRequest
+
+from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program, Song
+
+if TYPE_CHECKING:
+    from music_assistant_models.auth import User
+
+CONF_TIMBRES = "timbres"
+CONF_NARRATION_HOSTS = "narration_hosts"
+DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
+PAGE_ASSETS = {
+    "": ("index.html", "text/html"),
+    "app.js": ("app.js", "application/javascript"),
+    "style.css": ("style.css", "text/css"),
+}
+WEB_DIR = Path(__file__).with_name("web")
+
+
+@dataclass
+class Conversation:
+    """The latest MusicBuddy turn for one MA user."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    account_id: str | None = None
+    program: Program | None = None
+    turn: str | None = None
+
+
+@dataclass(frozen=True)
+class Clip:
+    """One expiring QQ MusicBuddy voice segment."""
+
+    name: str
+    url: str
+    expires_at: float
+
+
+def build_client(provider: QQMusicProvider) -> MusicBuddy:
+    """Send MusicBuddy business requests through MA's existing QQ SDK client."""
+    sdk = provider._qq_client
+    if sdk is None:
+        raise MusicBuddyError("The QQ Music source is still connecting.")
+
+    async def call(module: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        async def execute() -> dict[str, Any]:
+            return await sdk.execute(
+                CgiRequest(
+                    _executor=sdk,
+                    module=module,
+                    method=method,
+                    param=params,
+                    require_login=True,
+                )
+            )
+
+        pending = execute()
+        try:
+            return await provider._run_with_session(pending)
+        except MusicAssistantError as err:
+            raise MusicBuddyError(
+                f"QQ Music could not complete {method} for this account."
+            ) from err
+        finally:
+            # The provider can fail during credential refresh before it awaits the request.
+            pending.close()
+
+    return MusicBuddy(call)
+
+
+def _timbres(config: str) -> dict[str, str]:
+    """Parse the configured display label and original QQ timbre ID on each line."""
+    result = {}
+    for line in config.replace(",", "\n").splitlines():
+        label, separator, timbre = line.partition("=")
+        if separator and label.strip() and timbre.strip():
+            result[timbre.strip()] = label.strip()
+    return result
+
+
+def _allowed_voice_url(url: str, hosts: tuple[str, ...]) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        return (
+            parsed.scheme == "https"
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and any(host == domain or host.endswith(f".{domain}") for domain in hosts)
+        )
+    except ValueError:
+        return False
+
+
+class MusicBuddyProvider(PluginProvider):
+    """Use the QQ MusicBuddy service and MA's existing player queues."""
+
+    async def handle_async_init(self) -> None:
+        """Initialize the transient state of the page."""
+        self._conversations: dict[str, Conversation] = {}
+        self._clips: dict[str, Clip] = {}
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Configure QQ-native timbre IDs and narration CDN hosts."""
+        return (
+            ConfigEntry(
+                key=CONF_TIMBRES,
+                type=ConfigEntryType.STRING,
+                label="MusicBuddy voices",
+                description="Original QQ voice IDs as name=ID pairs separated by commas.",
+                default_value="",
+                required=False,
+            ),
+            ConfigEntry(
+                key=CONF_NARRATION_HOSTS,
+                type=ConfigEntryType.STRING,
+                label="Narration domains",
+                description="Comma-separated QQ narration domains.",
+                default_value=DEFAULT_NARRATION_HOSTS,
+                required=False,
+                advanced=True,
+            ),
+        )
+
+    def _accounts(self, user: User) -> list[QQMusicProvider]:
+        return [
+            provider
+            for provider in self.mass.get_providers_for_user(user)
+            if isinstance(provider, QQMusicProvider) and provider.available
+        ]
+
+    def _voices(self) -> dict[str, str]:
+        return _timbres(str(self.config.get_value(CONF_TIMBRES) or ""))
+
+    def _hosts(self) -> tuple[str, ...]:
+        hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
+        return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
+
+    def _page_state(self, user: User) -> dict[str, Any]:
+        return {
+            "accounts": [
+                {"id": account.instance_id, "name": account.name}
+                for account in self._accounts(user)
+            ],
+            "voices": [{"id": timbre, "name": label} for timbre, label in self._voices().items()],
+            "players": [
+                {"id": queue.queue_id, "name": queue.display_name}
+                for queue in self.mass.player_queues.all_queues()
+                if queue.available
+            ],
+        }
+
+    async def handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
+        """Dispatch the authenticated MA provider page requests."""
+        if request.method == "GET" and path in PAGE_ASSETS:
+            filename, content_type = PAGE_ASSETS[path]
+            content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
+            return web.Response(text=content, content_type=content_type)
+
+        if (user := get_current_user()) is None:
+            raise web.HTTPUnauthorized
+        if request.method == "GET" and path == "state":
+            return web.json_response(self._page_state(user))
+        if request.method != "POST" or path not in {"chat", "queue", "reset"}:
+            raise web.HTTPNotFound
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType
+        if request.content_length is None or request.content_length > 8192:
+            raise web.HTTPBadRequest(text="Send a JSON body no larger than 8 KiB.")
+        try:
+            data = await request.json()
+        except (UnicodeError, ValueError) as err:
+            raise web.HTTPBadRequest(text="Invalid JSON.") from err
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="Expected a JSON object.")
+
+        conversation = self._conversations.setdefault(user.user_id, Conversation())
+        async with conversation.lock:
+            try:
+                if path == "reset":
+                    conversation.account_id = None
+                    conversation.program = None
+                    conversation.turn = None
+                    return web.json_response({})
+                if path == "chat":
+                    return web.json_response(await self._chat(user, conversation, data))
+                return web.json_response(await self._queue(user, conversation, data))
+            except (MusicBuddyError, MusicAssistantError) as err:
+                return web.json_response({"error": str(err)}, status=400)
+
+    async def _chat(
+        self, user: User, conversation: Conversation, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        message = data.get("message")
+        if not isinstance(message, str) or not message.strip() or len(message) > 1000:
+            raise MusicBuddyError("Enter a message between 1 and 1,000 characters.")
+        account = self._account(user, data.get("account_id"))
+        prior = conversation.program if conversation.account_id == account.instance_id else None
+
+        program = await build_client(account).chat(
+            prior.session_id if prior else None,
+            message.strip(),
+            limit=MAX_TRACKS,
+        )
+        conversation.account_id = account.instance_id
+        conversation.program = program
+        conversation.turn = uuid4().hex
+        return {
+            "turn": conversation.turn,
+            "reply": program.reply,
+            "songs": [{"id": song.id, "title": song.title} for song in program.songs],
+        }
+
+    def _account(self, user: User, account_id: object) -> QQMusicProvider:
+        for account in self._accounts(user):
+            if account.instance_id == account_id:
+                return account
+        raise MusicBuddyError("Select a connected QQ Music source in Music Assistant.")
+
+    async def _queue(
+        self, user: User, conversation: Conversation, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        program = conversation.program
+        if not program or not conversation.turn or conversation.turn != data.get("turn"):
+            raise MusicBuddyError("Ask MusicBuddy for a fresh recommendation first.")
+        account = self._account(user, conversation.account_id)
+        queue_id = data.get("queue_id")
+        if not isinstance(queue_id, str) or not any(
+            queue.queue_id == queue_id and queue.available
+            for queue in self.mass.player_queues.all_queues()
+        ):
+            raise MusicBuddyError("Choose an available Music Assistant player.")
+        timbre = data.get("timbre")
+        if timbre is not None and (not isinstance(timbre, str) or timbre not in self._voices()):
+            raise MusicBuddyError("Select one of the configured MusicBuddy voices.")
+
+        now = monotonic()
+        self._clips = {
+            clip_id: clip for clip_id, clip in self._clips.items() if clip.expires_at > now
+        }
+        client = build_client(account)
+        media: list[SoundEffect | Track] = []
+        pending_clips: dict[str, Clip] = {}
+        skipped: list[int] = []
+        narration_missing: list[int] = []
+        for song in program.songs:
+            try:
+                track = await account.get_track(str(song.id))
+            except MediaNotFoundError:
+                skipped.append(song.id)
+                continue
+            if not track.available:
+                skipped.append(song.id)
+                continue
+            if timbre is not None:
+                new_clips = await self._narration(client, program, song, track.name, timbre)
+                if not new_clips:
+                    narration_missing.append(song.id)
+                pending_clips.update(new_clips)
+                media.extend(self._effect(clip_id, clip) for clip_id, clip in new_clips.items())
+            media.append(track)
+        if not media:
+            raise MusicBuddyError("The QQ Music source could not resolve the recommended songs.")
+
+        self._clips.update(pending_clips)
+        try:
+            await self.mass.player_queues.play_media(queue_id, media, option=QueueOption.NEXT)
+        except BaseException:
+            for clip_id in pending_clips:
+                self._clips.pop(clip_id, None)
+            raise
+        conversation.turn = None
+        return {
+            "tracks": len(media) - len(pending_clips),
+            "clips": len(pending_clips),
+            "skipped_songs": skipped,
+            "songs_without_narration": narration_missing,
+        }
+
+    async def _narration(
+        self, client: MusicBuddy, program: Program, song: Song, title: str, timbre: str
+    ) -> dict[str, Clip]:
+        try:
+            narration = await client.narration(program.session_id, song.id, timbre)
+        except MusicBuddyError:
+            return {}
+        hosts = self._hosts()
+        if not all(_allowed_voice_url(url, hosts) for url in narration.urls):
+            return {}
+        return {
+            uuid4().hex: Clip(f"MusicBuddy · {title}", url, narration.expires_at)
+            for url in narration.urls
+        }
+
+    def _effect(self, clip_id: str, clip: Clip) -> SoundEffect:
+        return SoundEffect(
+            item_id=clip_id,
+            provider=self.instance_id,
+            name=clip.name,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=clip_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    is_unique=True,
+                )
+            },
+        )
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Resolve only the voice segment that was queued for this plugin."""
+        clip = self._clips.get(item_id)
+        remaining = int(clip.expires_at - monotonic()) if clip else 0
+        if media_type != MediaType.SOUND_EFFECT or clip is None or remaining <= 0:
+            raise MediaNotFoundError("MusicBuddy narration has expired or is unavailable.")
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            media_type=media_type,
+            stream_type=StreamType.HTTP,
+            audio_format=AudioFormat(content_type=ContentType.try_parse(urlsplit(clip.url).path)),
+            path=clip.url,
+            expiration=remaining,
+        )
