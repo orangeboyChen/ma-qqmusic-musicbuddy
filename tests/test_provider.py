@@ -76,6 +76,20 @@ async def test_weather_relays_device_location_and_city_without_using_server_ip(r
     assert (await weather(city="")).status == 400
 
 
+async def test_transport_uses_ma_local_queue_and_does_not_start_external_music(rig):
+    await rig.provider._transport({"item": "fixture-a", "seek": None})
+    rig.queues.resume.assert_awaited_once_with("speaker")
+    await rig.provider._transport({"item": "fixture-a", "seek": None})
+    rig.queues.pause.assert_awaited_once_with("speaker")
+    await rig.provider._transport({"item": "fixture-b", "seek": 3700})
+    rig.queues.play_index.assert_awaited_once_with("speaker", "fixture-b", seek_position=3)
+
+    rig.queues.items("speaker")[0].media_item.provider_mappings[0].provider_domain = "qqmusic"
+    with pytest.raises(MusicBuddyError, match="本地曲库"):
+        await rig.provider._transport({"item": "fixture-a", "seek": None})
+    assert rig.queues.play_index.await_count == 1
+
+
 async def test_chat_page_keeps_session_and_enqueues_selected_original_voice(rig, monkeypatch):
     await rig.provider.handle_async_init()
     buddy = SimpleNamespace(

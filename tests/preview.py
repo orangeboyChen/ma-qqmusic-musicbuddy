@@ -1,6 +1,7 @@
 """Run the real plugin page and its handlers on an offline test host."""
 
 import argparse
+from base64 import b64decode
 from time import monotonic
 from types import SimpleNamespace
 
@@ -12,6 +13,16 @@ from qqmusic_musicbuddy.client import Narration, Program, Song
 from .harness import make_rig
 
 PAGE = "/provider_page/local-preview/"
+FIXTURE_COVERS = {
+    "fixture-cover": (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOI9JoC"
+        "AAI3ATibz086AAAAAElFTkSuQmCC"
+    ),
+    "fixture-next-cover": (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQrSsB"
+        "AAH7ASCB1iqfAAAAAElFTkSuQmCC"
+    ),
+}
 
 
 class FixtureBuddy:
@@ -79,10 +90,17 @@ def preview(monkeypatch):
     async def page(request):
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
+    async def cover(request):
+        asset = FIXTURE_COVERS.get(request.match_info["asset"])
+        if asset is None:
+            raise web.HTTPNotFound
+        return web.Response(body=b64decode(asset), content_type="image/png")
+
     app = web.Application(middlewares=[policy])
     app.on_startup.append(start)
     app.router.add_get("/", home)
     app.router.add_get("/qqmusic-musicbuddy/{asset}", rig.module.serve_original_page)
+    app.router.add_get("/imageproxy/{asset}", cover)
     app.router.add_route("*", PAGE + "{tail:.*}", page)
     return app
 

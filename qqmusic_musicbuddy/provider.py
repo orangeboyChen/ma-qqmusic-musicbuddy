@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from music_assistant_models.auth import User
+    from music_assistant_models.player_queue import PlayerQueue
 
 CONF_NARRATION_HOSTS = "narration_hosts"
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
@@ -204,12 +205,17 @@ class MusicBuddyProvider(PluginProvider):
         hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
         return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
 
+    def _active_queue(self) -> PlayerQueue | None:
+        queues = [queue for queue in self.mass.player_queues.all_queues() if queue.available]
+        return (
+            next((entry for entry in queues if entry.active), None)
+            or next((entry for entry in queues if entry.items), None)
+            or next(iter(queues), None)
+        )
+
     def _player_snapshot(self) -> dict[str, Any]:
         """Read the active MA queue without resolving any media streams."""
-        queues = [queue for queue in self.mass.player_queues.all_queues() if queue.available]
-        queue = next((entry for entry in queues if entry.active), None)
-        if queue is None:
-            queue = next((entry for entry in queues if entry.items), None)
+        queue = self._active_queue()
         if queue is None:
             return {"tracks": [], "current_id": None, "elapsed": 0, "playing": False}
 
@@ -225,6 +231,7 @@ class MusicBuddyProvider(PluginProvider):
             tracks.append(
                 {
                     "id": index,
+                    "queue_item_id": item.queue_item_id,
                     "title": getattr(item.media_item, "name", None) or item.name,
                     "artist": getattr(item.media_item, "artist_str", ""),
                     "duration": item.duration or 0,
@@ -261,7 +268,14 @@ class MusicBuddyProvider(PluginProvider):
             raise web.HTTPFound(f"/qqmusic-musicbuddy/view#{provider_path}")
         if request.method == "GET" and path == "state":
             return web.json_response(self._page_state(user))
-        if request.method != "POST" or path not in {"chat", "queue", "reset", "voice", "weather"}:
+        if request.method != "POST" or path not in {
+            "chat",
+            "queue",
+            "reset",
+            "voice",
+            "weather",
+            "transport",
+        }:
             raise web.HTTPNotFound
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType
@@ -291,6 +305,13 @@ class MusicBuddyProvider(PluginProvider):
                 weather = await self._weather(account, data)
                 return web.json_response(weather)
             except MusicBuddyError as err:
+                return web.json_response({"error": str(err)}, status=400)
+
+        if path == "transport":
+            try:
+                await self._transport(data)
+                return web.json_response(self._player_snapshot())
+            except (MusicBuddyError, MusicAssistantError) as err:
                 return web.json_response({"error": str(err)}, status=400)
 
         conversation = self._conversations.setdefault(user.user_id, Conversation())
@@ -329,6 +350,45 @@ class MusicBuddyProvider(PluginProvider):
         ):
             raise MusicBuddyError("请授权浏览器定位。也可以在原版天气面板选择城市。")
         return await location_weather(self.mass.http_session, latitude, longitude)
+
+    async def _transport(self, data: dict[str, Any]) -> None:
+        """Use MA's existing playback handoff for tracks already in its local queue."""
+        queue = self._active_queue()
+        if queue is None:
+            raise MusicBuddyError("Music Assistant 还没有可用的播放器。")
+        if not queue.items:
+            raise MusicBuddyError("MA 待播队列为空。请先从本地曲库加入曲目。")
+
+        controller = self.mass.player_queues
+        item_id = data.get("item")
+        seek = data.get("seek")
+        if not isinstance(item_id, str) or not item_id:
+            raise MusicBuddyError("请选择 MA 待播列表中的本地曲目。")
+        if seek is not None and (type(seek) not in (int, float) or not 0 <= seek <= 86_400_000):
+            raise MusicBuddyError("播放进度无效。")
+
+        is_current = bool(queue.current_item and queue.current_item.queue_item_id == item_id)
+        if is_current and seek is None and queue.state == PlaybackState.PLAYING:
+            await controller.pause(queue.queue_id)
+            return
+
+        items = controller.items(queue.queue_id, limit=queue.items)
+        if not any(item.queue_item_id == item_id for item in items):
+            raise MusicBuddyError("待播列表已更新。请选择当前列表中的曲目。")
+        for item in items:
+            mappings = item.media_item.provider_mappings if item.media_item else ()
+            providers = {mapping.provider_domain for mapping in mappings if mapping.available}
+            if providers != {"filesystem_local"}:
+                raise MusicBuddyError("请在 MA 使用由本地曲库曲目组成的队列。")
+        if queue.autoplay_enabled or queue.is_dynamic:
+            raise MusicBuddyError("此队列会自动获取曲目。请在 MA 选择现有的本地曲目队列。")
+
+        if is_current and seek is None and queue.state == PlaybackState.PAUSED:
+            await controller.resume(queue.queue_id)
+        else:
+            await controller.play_index(
+                queue.queue_id, item_id, seek_position=int((seek or 0) / 1000)
+            )
 
     async def _chat(
         self, user: User, conversation: Conversation, data: dict[str, Any]

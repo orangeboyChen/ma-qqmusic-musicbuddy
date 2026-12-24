@@ -4,7 +4,8 @@ import type {PlayerSnapshot, Weather} from "./api";
 type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {turn: string; reply: string; songs: Array<{id: number; title: string}>};
 type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean} |
-  {action: "voice"; voice: string | null} | {action: "weather"; city: string};
+  {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
+  {action: "transport"; item: string | null; seek: number | null};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
 type StateListener = (data: object) => void;
@@ -27,6 +28,7 @@ const react = "https://y.qq.com/lib/commercial/h5/";
 const assistant = "music.aiAssistant.AiAssistantCtrlCenter";
 const entryId = "ma-musicbuddy-bridge";
 const musicBuddyChunks = [0, 1, 2, 3, 4, 5, 6, 7, 24];
+const maQueueSongType = -1;
 
 function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
   const items = new Map<string, string>();
@@ -157,7 +159,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
     const songList = tracks.map((track) => ({
       id: track.id, name: track.title, singer: track.artist,
-      imgUrl: track.cover ? new URL(track.cover, window.location.origin).href : "", type: 0,
+      imgUrl: track.cover ? new URL(track.cover, window.location.origin).href : "", type: maQueueSongType,
     }));
     return {
       cmd: 3, songList, status: playing ? 1 : 0, currentSongInfo: songList[index],
@@ -202,6 +204,18 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         state.selectedVoice = voice;
         callback?.({timbre: voice ?? "", setting: {guest_voice_enabled: voice ? 1 : 0}});
       }).catch(() => callback?.({timbre: state.selectedVoice ?? ""}));
+    }
+    if (params.cmd === 1 || (params.cmd === 2 && typeof params.seek === "number")) {
+      const track = params.type === maQueueSongType
+        ? state.queue.tracks.find((track) => track.id === params.songId)
+        : undefined;
+      const seek = typeof params.seek === "number" ? params.seek : null;
+      void send<PlayerSnapshot>({action: "transport", item: track?.queue_item_id ?? null, seek}).then((queue) => {
+        state.queue = queue;
+        const update = playerState();
+        if (callback) callback(update);
+        else for (const listener of listeners) listener(update);
+      }).catch(() => callback?.(playerState()));
     }
   }
   return {Service, native, subscribe, unsubscribe};

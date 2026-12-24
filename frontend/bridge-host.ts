@@ -8,6 +8,7 @@ const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean()}),
   z.object({action: z.literal("voice"), id: z.int(), voice: z.nullable(z.string())}),
   z.object({action: z.literal("weather"), id: z.int(), city: z.string()}),
+  z.object({action: z.literal("transport"), id: z.int(), item: z.nullable(z.string()), seek: z.nullable(z.number())}),
 ]);
 
 const frame = document.querySelector("#original");
@@ -51,6 +52,8 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
       return api.setVoice(message.voice);
     case "weather":
       return api.weather(message.city, select.value, message.city ? undefined : await deviceLocation());
+    case "transport":
+      return api.transport(message.item, message.seek);
   }
 }
 
@@ -81,7 +84,7 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
         const {id} = result.data;
         try {
           const value = await dispatch(result.data, account);
-          if (["chat", "voice", "weather"].includes(result.data.action)) report("");
+          if (["chat", "voice", "weather", "transport"].includes(result.data.action)) report("");
           port1.postMessage({id, value});
         } catch (error) {
           const message = error instanceof Error ? error.message : "暂时无法完成请求。";

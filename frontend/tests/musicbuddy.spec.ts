@@ -45,6 +45,9 @@ test("shows the original view with its queue, chat, voice and device location", 
   await frame.getByRole("button", {name: "使用当前位置"}).click();
   const locationBody: unknown = (await locationRequest).postDataJSON();
   expect(locationBody).toMatchObject({city: "", latitude: 39.91, longitude: 116.4});
+  const playResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/transport"));
+  await frame.getByRole("button", {name: "播放当前曲目"}).click();
+  expect(await (await playResponse).json()).toMatchObject({playing: true});
   await page.reload();
   await expect(frame.getByRole("button", {name: "提交原版消息"})).toBeVisible();
   const savedVoice = await page.request.get("/provider_page/local-preview/state");
@@ -78,11 +81,12 @@ const fixtureRuntime = `
     if (id !== 24) return;
     window.webpackJsonp.push([[24], {491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports) => {
       exports.default = (root) => {
-        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside>';
-        const [chat, voice, weather, location] = root.querySelectorAll('button');
+        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside>';
+        const [chat, voice, weather, location, play] = root.querySelectorAll('button');
         const native = require(572).a;
         require(491).a.onAIRadioUpdate(() => {});
         native({cmd: 'AIRadioUpdate', params: {cmd: 3}, callback: ({songList}) => {
+          play.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 1, songId: songList[0].id, type: songList[0].type}});
           for (const song of songList) {
             const row = document.createElement('li');
             row.textContent = song.name;

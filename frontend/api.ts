@@ -2,7 +2,7 @@ import * as z from "zod/mini";
 
 const option = z.object({id: z.string(), name: z.string()});
 const queueTrack = z.object({
-  id: z.int(), title: z.string(), artist: z.string(), duration: z.number(), cover: z.string(),
+  id: z.int(), queue_item_id: z.string(), title: z.string(), artist: z.string(), duration: z.number(), cover: z.string(),
 });
 const queue = z.object({
   tracks: z.array(queueTrack), current_id: z.nullable(z.int()), elapsed: z.number(), playing: z.boolean(),
@@ -77,5 +77,8 @@ export const api = {
   },
   weather(city: string, accountId: string, coordinates?: Coordinates) {
     return request("weather", weather, {city, account_id: accountId, ...coordinates});
+  },
+  transport(item: string | null, seek: number | null) {
+    return request("transport", queue, {item, seek});
   },
 };

@@ -61,12 +61,30 @@ def make_rig(monkeypatch):
     account = QQSource()
     items = [
         SimpleNamespace(
+            queue_item_id="fixture-a",
             name="测试曲目 A",
-            media_item=None,
+            media_item=SimpleNamespace(
+                provider_mappings=[
+                    SimpleNamespace(
+                        provider_domain="filesystem_local",
+                        available=True,
+                    )
+                ]
+            ),
             image=SimpleNamespace(provider="fixture", path="cover.png"),
             duration=165,
         ),
-        SimpleNamespace(name="测试曲目 B", media_item=None, image=None, duration=230),
+        SimpleNamespace(
+            queue_item_id="fixture-b",
+            name="测试曲目 B",
+            media_item=SimpleNamespace(
+                provider_mappings=[
+                    SimpleNamespace(provider_domain="filesystem_local", available=True)
+                ],
+            ),
+            image=SimpleNamespace(provider="fixture", path="next-cover.png"),
+            duration=230,
+        ),
     ]
     player = SimpleNamespace(
         queue_id="speaker",
@@ -78,15 +96,35 @@ def make_rig(monkeypatch):
         current_item=items[0],
         corrected_elapsed_time=20,
         state=PlaybackState.PAUSED,
+        autoplay_enabled=False,
+        is_dynamic=False,
     )
+
+    async def play_index(_queue_id, item_id, seek_position=0):
+        player.current_index = next(
+            index for index, item in enumerate(items) if item.queue_item_id == item_id
+        )
+        player.current_item = items[player.current_index]
+        player.corrected_elapsed_time = seek_position
+        player.state = PlaybackState.PLAYING
+
+    async def resume(_queue_id):
+        player.state = PlaybackState.PLAYING
+
+    async def pause(_queue_id):
+        player.state = PlaybackState.PAUSED
+
     queues = SimpleNamespace(
         all_queues=lambda: [player],
-        items=lambda _queue_id, offset=0: items[offset:],
+        items=lambda _queue_id, limit=500, offset=0: items[offset : offset + limit],
+        play_index=AsyncMock(side_effect=play_index),
+        resume=AsyncMock(side_effect=resume),
+        pause=AsyncMock(side_effect=pause),
         play_media=AsyncMock(),
     )
     mass = SimpleNamespace(
         player_queues=queues,
-        metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, _path: "fixture-cover"),
+        metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, path: f"fixture-{path[:-4]}"),
         get_providers_for_user=lambda user: [account],
     )
     manifest = ProviderManifest.from_json(
