@@ -80,6 +80,41 @@ jobs:
         working-directory: ma-frontend
         run: |
           git apply ../integrations/ma-frontend.patch
+          mkdir -p public/assets/musicbuddy
+          cp ../qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} public/assets/musicbuddy/
           pnpm install --frozen-lockfile
           pnpm exec vue-tsc --noEmit
           pnpm exec vitest run src/helpers/provider_pages.test.ts tests/components/navigation
+
+  catalog:
+    strategy:
+      matrix:
+        channel: ['2.11', nightly]
+    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@f9f3202d26adfbaee4bff73b0d2f660b9b18381c
+    with:
+      folder: qqmusic_musicbuddy
+      channel: ${{ matrix.channel }}
+
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        tag: ['2.11', nightly]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: music-assistant/community-provider-template
+          ref: 9312404360181abc8ed79e205eeaf5527416d310
+          path: template
+          persist-credentials: false
+      - run: cp template/tests/test_files.py tests/integration/test_files.py
+      - name: Start Music Assistant and load the plugin
+        run: |
+          docker run --rm --entrypoint sh --volume "$PWD:/project:ro" --workdir /project \
+            -e PYTHONDONTWRITEBYTECODE=1 -e MA_TEST_BOOT=1 ghcr.io/music-assistant/server:${{ matrix.tag }} \
+            -c 'uv pip install --target /tmp/testkit -q pytest==9.1.1 pytest-asyncio==1.5.0 &&
+                PYTHONPATH=/tmp/testkit python -m pytest -q -p no:cacheprovider -o asyncio_mode=auto tests/integration --tb=short'

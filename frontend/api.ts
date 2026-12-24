@@ -32,17 +32,23 @@ const reply = z.object({
 
 const serverError = z.object({error: z.string()});
 
+function pageUrl(path: string) {
+  const providerPath = window.location.pathname.startsWith("/provider_page/")
+    ? window.location.pathname
+    : window.location.hash.slice(1);
+  if (!/^\/provider_page\/[A-Za-z0-9_-]+\/$/.test(providerPath)) {
+    throw new Error("请从 Music Assistant 的插件菜单打开 QQ音乐 · 音乐搭子。");
+  }
+  return new URL(providerPath + path, window.location.href);
+}
+
 async function request<T>(
   path: string,
   schema: z.ZodMiniType<T>,
   body?: Record<string, string | number | boolean | null>,
 ): Promise<T> {
-  const providerPath = window.location.hash.slice(1);
-  if (!/^\/provider_page\/[A-Za-z0-9_-]+\/$/.test(providerPath)) {
-    throw new Error("请从 Music Assistant 的插件菜单打开 QQ音乐 · 音乐搭子。");
-  }
   const response = await fetch(
-    providerPath + path,
+    pageUrl(path),
     body === undefined
       ? {credentials: "omit"}
       : {
@@ -67,6 +73,7 @@ async function request<T>(
 }
 
 export const api = {
+  pageUrl,
   load() {
     return request("state", pageState);
   },

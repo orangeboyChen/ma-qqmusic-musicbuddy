@@ -101,9 +101,13 @@ def preview(monkeypatch):
                 },
             )
         else:
-            response = await handler(request)
-        response.headers["Content-Security-Policy"] = (
-            "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'none'"
+            try:
+                response = await handler(request)
+            except web.HTTPException as err:
+                response = web.Response(status=err.status, text=err.text)
+        response.headers.add(
+            "Content-Security-Policy",
+            "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'none'",
         )
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Cache-Control"] = "no-store"
@@ -124,6 +128,9 @@ def preview(monkeypatch):
         raise web.HTTPFound(PAGE)
 
     async def page(request):
+        name = request.match_info["tail"]
+        if name in {"frame.html", "bridge-frame.js"}:
+            return web.Response(text=(rig.module.WEB_DIR / name).read_text(encoding="utf-8"))
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
     async def cover(request):
@@ -134,8 +141,10 @@ def preview(monkeypatch):
 
     app = web.Application(middlewares=[policy])
     app.on_startup.append(start)
+    from os import environ
+
+    rig.provider.mass.storage_path = environ.get("MUSICBUDDY_VIEW_DIR", "/nonexistent")
     app.router.add_get("/", home)
-    app.router.add_get("/qqmusic-musicbuddy/{asset}", rig.module.serve_original_page)
     app.router.add_get("/imageproxy/{asset}", cover)
     app.router.add_route("*", PAGE + "{tail:.*}", page)
     return app

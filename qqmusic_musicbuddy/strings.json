@@ -1,0 +1,29 @@
+{
+  "manifest": {
+    "description": "Use QQ Music for companion chat, song recommendations, diary, weather and optional spoken track introductions."
+  },
+  "page": {
+    "label": "QQ Music · MusicBuddy"
+  },
+  "config_entries": {
+    "musicbuddy_enabled": {
+      "label": "MusicBuddy",
+      "description": "Enable MusicBuddy for the active player. Turning it off keeps the queue."
+    },
+    "voice_enabled": {
+      "label": "Spoken introductions",
+      "description": "Mix spoken introductions on supported Sendspin players."
+    },
+    "timbre": {
+      "label": "Voice"
+    },
+    "web_console": {
+      "label": "Web console",
+      "description": "Allow access to the provider page. Background announcements work independently."
+    },
+    "narration_hosts": {
+      "label": "Narration domains",
+      "description": "Comma-separated QQ narration domains."
+    }
+  }
+}

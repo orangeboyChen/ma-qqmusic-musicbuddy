@@ -55,8 +55,8 @@ export function mountPhoneControls(frame: HTMLIFrameElement) {
 
 export function bindPhoneView() {
   const phone = matchMedia("(max-width: 720px)");
-  const origin = new URL(document.URL).origin;
-  const show = (view: "chat" | "player") => { window.parent.postMessage("mb:" + view, origin); };
+  const origin = "null";
+  const show = (view: "chat" | "player") => { window.parent.postMessage("mb:" + view, "*"); };
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (event.source !== window.parent || event.origin !== origin) return;
     if (!event.data || typeof event.data !== "object" || !("panel" in event.data)) return;

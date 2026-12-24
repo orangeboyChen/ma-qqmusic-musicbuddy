@@ -7,22 +7,17 @@ test.beforeEach(async ({request}) => {
 test("shows the original view with its queue, chat, voice and device location", async ({page, context}) => {
   await context.grantPermissions(["geolocation"], {origin: "http://127.0.0.1:8896"});
   await context.setGeolocation({latitude: 39.9075, longitude: 116.3972});
-  await page.route(/^https:\/\/(?:y\.qq\.com|music-file6\.y\.qq\.com)\//, async (route) => {
-    const file = new URL(route.request().url()).pathname.split("/").at(-1);
-    if (file?.endsWith(".css")) {
-      await route.fulfill({contentType: "text/css", body: ""});
-      return;
-    }
-    let body = "";
-    if (file?.startsWith("runtime.")) body = fixtureRuntime;
-    await route.fulfill({
-      contentType: "application/javascript",
-      body,
-    });
+  await page.route("**/frame", async (route) => {
+    const assets = await page.request.get("/provider_page/local-preview/bridge-frame.js");
+    const style = await page.request.get("/provider_page/local-preview/frame.html");
+    const view = (await style.text()).replace("__NONCE__", "testnonce").replace("<!-- local scripts -->",
+      '<script nonce="testnonce">' + fixtureRuntime + "\n" + (await assets.text()) + '</script>');
+    await route.fulfill({contentType: "text/plain", body:view,headers: {"Access-Control-Allow-Origin":"*"}});
   });
   await page.emulateMedia({colorScheme: "light"});
   await page.goto("/");
-  await expect(page).toHaveURL(/\/qqmusic-musicbuddy\/view#\/provider_page\/local-preview\/$/);
+  await expect(page).toHaveURL(/\/provider_page\/local-preview\/$/);
+  expect(await page.evaluate(() => window.origin)).toBe("null");
   await expect(page.getByRole("link", {name: "返回联调页"})).toHaveCount(0);
   const frame = page.frameLocator("iframe[title='QQ音乐 · 音乐搭子原版']");
   await expect(frame.locator("html")).toHaveCSS("background-color", "rgb(39, 33, 57)");
@@ -67,10 +62,8 @@ test("shows the original view with its queue, chat, voice and device location", 
   await expect(frame.getByText("timbre_jinyi")).toBeVisible();
   await frame.getByRole("button", {name: "查询北京天气"}).click();
   await expect(frame.getByText("北京 晴 18°C")).toBeVisible();
-  const locationRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/weather"));
   await frame.getByRole("button", {name: "使用当前位置"}).click();
-  const locationBody: unknown = (await locationRequest).postDataJSON();
-  expect(locationBody).toMatchObject({city: "", latitude: 39.91, longitude: 116.4});
+  await expect(page.getByRole("status")).toContainText("手动选择城市");
   const playResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/transport"));
   await frame.getByRole("button", {name: "播放当前曲目"}).click();
   expect(await (await playResponse).json()).toMatchObject({playing: true});
@@ -147,4 +140,5 @@ const fixtureRuntime = `
         location.onclick = () => lookupWeather('');
       };
     }}]);
-  };`;
+  };
+  document.addEventListener("musicbuddy:modules", () => require.e(24));`;

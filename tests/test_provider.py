@@ -4,7 +4,6 @@ import asyncio
 import json
 import sys
 import wave
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -23,20 +22,17 @@ def rig(monkeypatch):
     return make_rig(monkeypatch)
 
 
-async def test_original_page_route_is_registered_and_removed_with_provider(rig):
-    unregister = Mock()
-    register = Mock(return_value=unregister)
-    rig.provider.mass.webserver = SimpleNamespace(register_dynamic_route=register)
-
+async def test_unload_releases_subscription_and_removes_only_instance_settings(rig):
+    unsubscribe = Mock()
+    rig.provider.mass.subscribe = Mock(return_value=unsubscribe)
     await rig.provider.handle_async_init()
     await rig.provider.loaded_in_mass()
-    register.assert_called_once_with(
-        rig.module.ORIGINAL_PAGE_ROUTE, rig.module.serve_original_page, method="GET"
-    )
-
+    rig.provider.mass.config.set(rig.provider._settings_key, {"sessions": {}})
     await rig.provider.unload()
-    await rig.provider.unload()
-    unregister.assert_called_once_with()
+    assert rig.provider.mass.config.get(rig.provider._settings_key)
+    await rig.provider.unload(is_removed=True)
+    unsubscribe.assert_called_once_with()
+    assert rig.provider.mass.config.get(rig.provider._settings_key) is None
 
 
 async def test_sdk_adapter_preserves_existing_auth_and_rpc_arguments(rig):
@@ -138,13 +134,14 @@ async def test_chat_restores_history_and_replaces_next_in_order(rig, monkeypatch
     async def route(request):
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
-    app.router.add_get("/qqmusic-musicbuddy/{asset}", rig.module.serve_original_page)
     app.router.add_route("*", "/{tail:.*}", route)
     source = {"account_id": "qq-test"}
     async with TestClient(TestServer(app)) as http:
         page = await http.get("/")
         assert page.ok and 'id="original"' in await page.text()
-        assert (await http.get("/qqmusic-musicbuddy/bridge-host.js")).ok
+        assert not page.history and "Location" not in page.headers
+        assert (await http.get("/manifest.json")).status == 404
+        assert (await http.get("/bridge-host.js")).ok
         assert not (await (await http.get("/state")).json())["enabled"]
         assert (await http.post("/chat", json={**source, "message": "Off"})).status == 400
         assert (await http.post("/enabled", json={**source, "enabled": True})).ok
@@ -244,9 +241,17 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
 
     async def announce(media, volume):
         assert volume is None and media.media_type == MediaType.ANNOUNCEMENT
-        path = Path(media.custom_data["announcement_url"])
-        paths.append(path)
-        with wave.open(str(path), "rb") as voice:
+        from io import BytesIO
+
+        from aiohttp import ClientSession
+
+        source = media.custom_data["announcement_url"]
+        assert source.startswith("http://127.0.0.1:")
+        paths.append(source)
+        async with ClientSession() as http, http.get(source) as response:
+            assert response.headers["Cache-Control"] == "no-store"
+            payload = await response.read()
+        with wave.open(BytesIO(payload), "rb") as voice:
             assert voice.getframerate() == 24000 and voice.getnframes() == 240
 
     protocol = SimpleNamespace(
@@ -266,7 +271,7 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
     for _ in range(2):
         await provider._queue_event(SimpleNamespace(object_id="speaker"))
     await provider._speaking["speaker"]
-    assert paths and not paths[0].exists()
+    assert paths
     protocol.play_announcement.assert_awaited_once()
     buddy.narration.assert_awaited_once_with("session", 42, "timbre_luming")
     assert queue.current_item is original
@@ -366,17 +371,53 @@ async def test_native_settings_and_console_access_are_independent(rig, monkeypat
     )
 
 
-async def test_migrate_only_legacy_speech_in_an_idle_queue(rig):
+async def test_forbidden_page_does_not_serve_assets_or_use_other_players(rig, monkeypatch):
     await rig.provider.handle_async_init()
-    queue = rig.queues.get("speaker")
-    old, current = rig.queues.items("speaker")
-    old.media_item.provider = rig.provider.instance_id
-    queue.current_index = 1
-    queue.current_item = current
-    rig.queues.update_items = Mock()
-    rig.provider._observe("speaker")
-    rig.queues.update_items.assert_not_called()
-    queue.state = PlaybackState.IDLE
-    rig.provider._observe("speaker")
-    rig.queues.update_items.assert_called_once_with("speaker", [current])
-    assert queue.current_item is current and queue.current_index == 0
+    monkeypatch.setattr(rig.module, "has_player_access", lambda *_: False)
+    assert rig.provider._active_queue() is None
+    assert rig.provider._player_snapshot()["tracks"] == []
+    request = SimpleNamespace(method="GET")
+    monkeypatch.setattr(rig.module, "has_scope", lambda *_: False)
+    with pytest.raises(web.HTTPForbidden):
+        await rig.provider.handle_page_request(request, "bridge-host.js")
+
+
+async def test_local_view_requires_reviewed_assets(rig, monkeypatch, tmp_path):
+    import hashlib
+    from zipfile import ZipFile
+
+    from qqmusic_musicbuddy import view
+
+    await rig.provider.handle_async_init()
+    rig.provider.mass.storage_path = str(tmp_path)
+    request = SimpleNamespace(method="GET")
+    with pytest.raises(web.HTTPServiceUnavailable):
+        await rig.provider.handle_page_request(request, "frame")
+    original = view.WEB_DIR
+    monkeypatch.setattr(view, "WEB_DIR", tmp_path)
+    payload = {
+        "test.min.js": "window.test=1",
+        "test.css": "html{}",
+        "test.chunk.js": "window.test++",
+    }
+    (tmp_path / "assets.json").write_text(
+        json.dumps(
+            {key: hashlib.sha256(value.encode()).hexdigest() for key, value in payload.items()}
+        )
+    )
+    for name in ["frame.html", "bridge-frame.js"]:
+        (tmp_path / name).write_bytes((original / name).read_bytes())
+
+    def write():
+        with ZipFile(tmp_path / view.VIEW_FILE, "w") as archive:
+            for name, body in payload.items():
+                archive.writestr(name, body)
+
+    write()
+    response = await rig.provider.handle_page_request(request, "frame")
+    assert "window.test=1" in response.text and "window.test++" in response.text
+    assert 'src="https:' not in response.text and "nonce-" in response.text
+    payload["test.min.js"] = "untrusted"
+    write()
+    with pytest.raises(ValueError, match="Unexpected QQ"):
+        view.render_frame(tmp_path)

@@ -1,5 +1,6 @@
 """Minimal MA host and QQ transport for offline tests."""
 
+import contextlib
 import importlib
 import sys
 import types
@@ -24,6 +25,12 @@ class PluginBase:
 
     def to_dict(self):
         return {"domain": self.domain}
+
+    async def unload(self, is_removed=False):
+        self.removed = is_removed
+
+    def _update_config_value(self, key, value):
+        self.mass.config.set_raw_provider_config_value(self.instance_id, key, value)
 
 
 class QQSource:
@@ -63,13 +70,17 @@ def make_rig(monkeypatch):
         "music_assistant.controllers.webserver.helpers.auth_middleware"
     ].get_current_user = lambda: user
     sys.modules["music_assistant.controllers.webserver.helpers.auth_middleware"].has_scope = (
-        lambda *_: False
+        lambda _, scope: scope.value == "queues.control"
     )
+    middleware = sys.modules["music_assistant.controllers.webserver.helpers.auth_middleware"]
+    middleware.has_player_access = lambda *_: True
+    middleware.user_auth_context = lambda user: contextlib.nullcontext()
     monkeypatch.delitem(sys.modules, "qqmusic_musicbuddy.provider", raising=False)
     provider_module = importlib.import_module("qqmusic_musicbuddy.provider")
     account = QQSource()
     items = [
         SimpleNamespace(
+            queue_id="speaker",
             userid="alice",
             media_type=MediaType.TRACK,
             queue_item_id="fixture-a",
@@ -88,6 +99,7 @@ def make_rig(monkeypatch):
             duration=165,
         ),
         SimpleNamespace(
+            queue_id="speaker",
             userid="alice",
             media_type=MediaType.TRACK,
             queue_item_id="fixture-b",
@@ -135,6 +147,7 @@ def make_rig(monkeypatch):
         player.state = PlaybackState.PAUSED
 
     queues = SimpleNamespace(
+        player_id_for=lambda queue: queue,
         all_queues=lambda: [player],
         get=lambda key: player if key == player.queue_id else None,
         items=lambda _queue_id, limit=500, offset=0: items[offset : offset + limit],
@@ -145,9 +158,13 @@ def make_rig(monkeypatch):
     )
     settings = {}
     mass = SimpleNamespace(
+        storage_path="/nonexistent",
         create_task=lambda coroutine, **kwargs: coroutine.close(),
-        config=SimpleNamespace(get=settings.get, set=settings.__setitem__),
+        config=SimpleNamespace(
+            get=settings.get, set=settings.__setitem__, remove=lambda k: settings.pop(k, None)
+        ),
         subscribe=lambda *_: lambda: None,
+        players=SimpleNamespace(get_player=lambda _: None),
         player_queues=queues,
         metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, path: f"fixture-{path[:-4]}"),
         get_providers_for_user=lambda user: [account],

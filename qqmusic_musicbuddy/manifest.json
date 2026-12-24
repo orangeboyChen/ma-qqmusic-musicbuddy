@@ -3,9 +3,13 @@
   "domain": "qqmusic_musicbuddy",
   "stage": "alpha",
   "name": "QQ音乐 · 音乐搭子",
-  "description": "Open the original QQ MusicBuddy interface in Music Assistant.",
-  "codeowners": ["@orangeboyChen"],
-  "requirements": ["qqmusic-api-python==0.9.1"],
+  "description": "Use QQ Music for companion chat, song recommendations, diary, weather and optional spoken track introductions.",
+  "codeowners": [
+    "@orangeboyChen"
+  ],
+  "requirements": [
+    "qqmusic-api-python==0.9.1"
+  ],
   "documentation": "https://github.com/orangeboyChen/ma-qqmusic-musicbuddy",
   "multi_instance": false,
   "depends_on": "qqmusic",
@@ -13,5 +17,13 @@
     "label": "QQ音乐 · 音乐搭子",
     "scope": "queues.control",
     "icon": "mdi-message-text-outline"
-  }
+  },
+  "provides": [
+    "fun"
+  ],
+  "icon": "message-text-outline",
+  "support_url": "https://github.com/orangeboyChen/ma-qqmusic-musicbuddy/issues",
+  "credits": [
+    "[QQMusicApi](https://github.com/L-1124/QQMusicApi)"
+  ]
 }

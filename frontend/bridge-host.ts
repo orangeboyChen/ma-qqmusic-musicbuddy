@@ -28,12 +28,20 @@ if (!(frame instanceof HTMLIFrameElement) || !(account instanceof HTMLSelectElem
   throw new Error("Missing MusicBuddy bridge controls");
 }
 
-const originalFrame = "/qqmusic-musicbuddy/frame";
+// Keep the scoped provider URL in the trusted host. The child gets no MA address.
+async function originalDocument() {
+  const response = await fetch(api.pageUrl("frame"), {credentials: "omit"});
+  if (!response.ok) throw new Error("请先按插件文档安装并校验 QQ 音乐原版界面资源。");
+  const html = await response.text();
+  const origin = new URL(response.url).origin;
+  return html.replace("__COVERS__", origin)
+    .replace("<head>", '<head><meta name="ma-origin" content="' + origin + '">');
+}
 
 function deviceLocation(): Promise<Coordinates> {
   return new Promise((resolve, reject) => {
     const fallback = () => { reject(new Error("无法获取设备位置，请在原版天气面板手动选择城市。")); };
-    if (!window.isSecureContext) {
+    if (!("geolocation" in navigator) || !window.isSecureContext || window.origin === "null") {
       fallback();
       return;
     }
@@ -87,10 +95,17 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
     }
     for (const entry of accounts) account.add(new Option(entry.name, entry.id));
     field.hidden = accounts.length < 2;
+    const original = await originalDocument();
     let port: MessagePort | undefined;
     window.addEventListener("message", (event: MessageEvent<unknown>) => {
       const child = frame.contentWindow;
-      if (!child || event.source !== child || event.origin !== "null" || event.data !== "musicbuddy:ready") return;
+      if (!child || event.source !== child || event.origin !== "null") return;
+      if (event.data === "mb:reload") {
+        port?.close();
+        frame.srcdoc = original;
+        return;
+      }
+      if (event.data !== "musicbuddy:ready") return;
       port?.close();
       const {port1, port2} = new MessageChannel();
       port = port1;
@@ -115,10 +130,10 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
     });
     account.addEventListener("change", () => {
       port?.close();
-      frame.src = originalFrame;
+      frame.srcdoc = original;
     });
     mountPhoneControls(frame);
-    frame.src = originalFrame;
+    frame.srcdoc = original;
   } catch (error) {
     report(error instanceof Error ? error.message : "无法连接 Music Assistant。");
   }

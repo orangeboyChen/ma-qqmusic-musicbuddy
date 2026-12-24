@@ -6,8 +6,9 @@
   <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <title>QQ音乐 · 音乐搭子原版界面</title>
-  <link rel="stylesheet" href="https://y.qq.com/n3/wk_v20/entry/index.0f49380b3.css">
-  <link rel="stylesheet" href="https://music-file6.y.qq.com/cosmetic/css/pc-css/skin_deep_default.css">
+  <base href="https://y.qq.com/">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__NONCE__'; style-src 'unsafe-inline'; img-src https://y.qq.com https://y.gtimg.cn data: __COVERS__/imageproxy/; font-src https://y.qq.com; form-action 'none'; base-uri https://y.qq.com">
+  <!-- local styles -->
   <style>
     html { background: #272139; }
     body { min-height: 100vh; margin: 0; color: #fff; overflow: hidden;
@@ -206,6 +207,6 @@
 </head>
 <body>
   <div id="js_app" class="layout_page">正在加载 QQ音乐 · 音乐搭子…</div>
-  <script src="/qqmusic-musicbuddy/bridge-frame.js"></script>
+  <!-- local scripts -->
 </body>
 </html>

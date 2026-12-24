@@ -199,10 +199,10 @@ index ca8e84c..1a19833 100644
        "party",
 diff --git a/src/views/MusicBuddyView.vue b/src/views/MusicBuddyView.vue
 new file mode 100644
-index 0000000..3d4585b
+index 0000000..0e01cb0
 --- /dev/null
 +++ b/src/views/MusicBuddyView.vue
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,68 @@
 +<script setup lang="ts">
 +import { MUSIC_BUDDY_DOMAIN, musicBuddyInApp } from "@/helpers/provider_pages";
 +import { api } from "@/plugins/api";
@@ -249,7 +249,7 @@ index 0000000..3d4585b
 +        throw new Error("Unexpected MusicBuddy session address");
 +      }
 +      // Only the local bridge can be framed. Never mount a manifest-supplied URL.
-+      source.value = "/qqmusic-musicbuddy/view#" + session.pathname;
++      source.value = "/assets/musicbuddy/connected.html#" + session.pathname;
 +    } catch {
 +      if (cancelled) return;
 +      toast.error($t("provider_pages.unavailable"));
@@ -267,6 +267,7 @@ index 0000000..3d4585b
 +    :title="$t('music_buddy')"
 +    class="block size-full border-0"
 +    referrerpolicy="no-referrer"
++    sandbox="allow-scripts"
 +    allow="geolocation 'self'"
 +  ></iframe>
 +</template>

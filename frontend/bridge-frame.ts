@@ -26,12 +26,14 @@ type QQWindow = Window & {
 };
 
 const qq = window as unknown as QQWindow;
-const entry = "https://y.qq.com/n3/wk_v20/entry/";
-const react = "https://y.qq.com/lib/commercial/h5/";
+function coverUrl(path: string): string {
+  if (!path.startsWith("/imageproxy/")) return "";
+  const origin = document.querySelector<HTMLMetaElement>('meta[name="ma-origin"]')?.content;
+  return origin ? new URL(path, origin).href : "";
+}
 const assistant = "music.aiAssistant.AiAssistantCtrlCenter";
 const companionModule = "music.modio.ModioCompanion";
 const entryId = "ma-musicbuddy-bridge";
-const musicBuddyChunks = [0, 1, 2, 3, 4, 5, 6, 7, 24];
 const maQueueSongType = -1;
 
 function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
@@ -54,7 +56,7 @@ function connect(): Promise<MessagePort> {
     }, 5000);
     function receive(event: MessageEvent<unknown>) {
       const port = event.ports[0];
-      if (event.source !== window.parent || event.origin !== new URL(document.URL).origin ||
+      if (event.source !== window.parent || event.origin !== "null" ||
           event.data !== "musicbuddy:connect" || !port) return;
       window.clearTimeout(timer);
       window.removeEventListener("message", receive);
@@ -86,17 +88,6 @@ function client(port: MessagePort) {
     }, 40000);
     pending.set(id, {resolve: (value) => { resolve(value as T); }, reject, timer});
     port.postMessage({...command, id});
-  });
-}
-
-function loadScript(url: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = url;
-    script.async = false;
-    script.onload = () => { resolve(); };
-    script.onerror = () => { reject(new Error("无法加载 QQ 音乐原版资源。")); };
-    document.head.append(script);
   });
 }
 
@@ -247,11 +238,11 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const index = tracks.findIndex((track) => track.id === current_id);
     document.body.style.setProperty("--mb-artist", JSON.stringify(tracks[index]?.artist ?? ""));
     const cover = tracks[index]?.cover;
-    const currentCover = cover ? new URL(cover, window.location.origin).href : "";
+    const currentCover = coverUrl(cover ?? "");
     document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
     const songList = tracks.map((track) => ({
       id: track.id, name: track.title, singer: track.artist,
-      imgUrl: track.cover ? new URL(track.cover, window.location.origin).href : "", type: maQueueSongType,
+      imgUrl: coverUrl(track.cover), type: maQueueSongType,
     }));
     return {
       cmd: 3, songList, description: state.queue.description ?? "", status: playing ? 1 : 0, currentSongInfo: songList[index],
@@ -389,7 +380,7 @@ async function mount(root: HTMLElement) {
       const {enabled} = await send<{enabled: boolean}>({action: "enable", enabled: !state.enabled});
       state.enabled = enabled;
       toggle.setAttribute("aria-checked", String(enabled));
-      if (enabled && document.body.dataset.empty) location.reload();
+      if (enabled && document.body.dataset.empty) window.parent.postMessage("mb:reload", "*");
     } finally {
       toggle.disabled = false;
     }
@@ -399,7 +390,7 @@ async function mount(root: HTMLElement) {
     const companion = !!root.querySelector(".ai_radio_page_companion");
     if (role !== companion) {
       role = companion;
-      window.parent.postMessage(role ? "mb:role" : "mb:classic", new URL(document.URL).origin);
+      window.parent.postMessage(role ? "mb:role" : "mb:classic", "*");
     }
     const bar = root.querySelector(".ai_radio_top_actions, .ai_radio_companion_top_actions");
     if (bar && toggle.parentElement !== bar) bar.append(toggle);
@@ -415,14 +406,8 @@ async function mount(root: HTMLElement) {
   qq.SPD = {init() { /* The frame does not use upstream analytics. */ }, timing: {}};
   qq.__renderMode__ = 1;
   qq.__ssrFirstPageData__ = "{}";
-  const base = document.createElement("base");
-  base.href = "https://y.qq.com/";
-  document.head.append(base);
-
-  await Promise.all([
-    `${react}react-18.2.0.min.js`, `${react}react-dom-18.2.0.min.js`,
-    `${entry}runtime.d6111369e38e3617f3fc.bundle.js`,
-  ].map(loadScript));
+  // The operator's verified view bundle is already in the sandbox.
+  document.dispatchEvent(new Event("musicbuddy:runtime"));
   const registry = qq.webpackJsonp;
   const push = registry.push;
   registry.push = (chunk: Chunk) => {
@@ -467,20 +452,16 @@ async function mount(root: HTMLElement) {
     // Register QQ's modules without launching the unrelated WebView routes.
     return push.call(registry, [ids, modules, ids.includes(entryId) ? startup : undefined]);
   };
-  await Promise.all([
-    "react-vendor.chunk.8d383bf0d.js", "tencent-sdk.chunk.d976d0dad.js",
-    "vendors.chunk.1a357edf8.js", "index.chunk.20f4a4525.js",
-  ].map((name) => loadScript(entry + name)));
-
+  document.dispatchEvent(new Event("musicbuddy:modules"));
   await new Promise<void>((resolve, reject) => {
     registry.push([[entryId], {[entryId]: (_module, _exports, require) => {
-      require.p = entry + "/";
-      Promise.all(musicBuddyChunks.map((id) => require.e(id))).then(() => {
+      try {
         const component = require(623).default;
         qq.ReactDOM.createRoot(root).render(qq.React.createElement(component));
-
         resolve();
-      }).catch(reject);
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error("无法初始化原版界面。"));
+      }
     }}, [[entryId]]]);
   });
 }

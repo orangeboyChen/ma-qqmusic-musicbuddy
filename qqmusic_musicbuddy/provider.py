@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import wave
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -15,7 +16,9 @@ from uuid import uuid4
 from aiohttp import ClientError, web
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
+    has_player_access,
     has_scope,
+    user_auth_context,
 )
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.qqmusic import QQMusicProvider
@@ -62,49 +65,21 @@ DEFAULT_VOICES = {
     "timbre_aqing_tianqin": "阿箐",
 }
 WEB_DIR = Path(__file__).with_name("web")
-ORIGINAL_PAGE_ROUTE = "/qqmusic-musicbuddy/*"
-PUBLIC_ASSETS = {
-    "/qqmusic-musicbuddy/view": ("connected.html", "text/html"),
-    "/qqmusic-musicbuddy/bridge-host.js": ("bridge-host.js", "application/javascript"),
-    "/qqmusic-musicbuddy/frame": ("frame.html", "text/html"),
-    "/qqmusic-musicbuddy/bridge-frame.js": ("bridge-frame.js", "application/javascript"),
+PAGE_ASSETS = {
+    "": ("connected.html", "text/html"),
+    "original": ("connected.html", "text/html"),
+    "bridge-host.js": ("bridge-host.js", "application/javascript"),
 }
-ORIGINAL_PAGE_HEADERS = {
+PAGE_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'none'; script-src 'self'; connect-src 'self'; frame-src 'self'; "
-        "style-src 'unsafe-inline'; "
-        "frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+        "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+        "frame-src 'self'; "
+        "style-src 'unsafe-inline'; img-src 'self' https://y.qq.com https://y.gtimg.cn data:; "
+        "font-src https://y.qq.com; form-action 'none'; base-uri https://y.qq.com"
     ),
-    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(self), microphone=()",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
-FRAME_HEADERS = {
-    **ORIGINAL_PAGE_HEADERS,
-    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(), microphone=()",
-    "Content-Security-Policy": (
-        "sandbox allow-scripts allow-forms; default-src 'none'; "
-        "script-src 'self' https://y.qq.com/n3/wk_v20/entry/ https://y.qq.com/lib/commercial/h5/; "
-        "style-src 'unsafe-inline' https://y.qq.com "
-        "https://music-file6.y.qq.com/cosmetic/css/pc-css/skin_deep_default.css; "
-        "img-src 'self' https://y.qq.com https://y.gtimg.cn data:; "
-        "font-src https://y.qq.com; base-uri https://y.qq.com; form-action 'none'; "
-        "upgrade-insecure-requests"
-    ),
-}
-
-
-async def serve_original_page(request: web.Request) -> web.Response:
-    """Serve static public shell assets; account operations live under the MA provider page."""
-    if request.path == "/qqmusic-musicbuddy/original":
-        raise web.HTTPFound("/")
-    asset = PUBLIC_ASSETS.get(request.path)
-    if asset is None:
-        raise web.HTTPNotFound
-    filename, content_type = asset
-    headers = FRAME_HEADERS if filename == "frame.html" else ORIGINAL_PAGE_HEADERS
-    content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
-    return web.Response(text=content, content_type=content_type, headers=headers)
 
 
 @dataclass
@@ -117,10 +92,35 @@ class Conversation:
     turn: str | None = None
 
 
-def _write_speech(path: Path, pcm: bytes) -> None:
-    with wave.open(str(path), "wb") as output:
-        output.setparams((1, 2, 24000, 0, "NONE", "NONE"))
-        output.writeframes(pcm)
+def _speech_wave(pcm: bytes) -> bytes:
+    """Make one WAV in memory for the announcement renderer."""
+    with BytesIO() as stream:
+        with wave.open(stream, "wb") as output:
+            output.setparams((1, 2, 24000, 0, "NONE", "NONE"))
+            output.writeframes(pcm)
+        return stream.getvalue()
+
+
+@asynccontextmanager
+async def _speech_source(pcm: bytes) -> AsyncGenerator[str]:
+    """The native renderer needs a short FFmpeg input URL. Serve only on loopback."""
+    audio = await asyncio.to_thread(_speech_wave, pcm)
+    path = f"/{uuid4().hex}.wav"
+
+    async def read(_request: web.Request) -> web.Response:
+        return web.Response(
+            body=audio, content_type="audio/wav", headers={"Cache-Control": "no-store"}
+        )
+
+    application = web.Application()
+    application.router.add_get(path, read)
+    runner = web.AppRunner(application, access_log=None, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}{path}"
+    finally:
+        await runner.cleanup()
 
 
 def build_client(provider: QQMusicProvider) -> MusicBuddy:
@@ -199,19 +199,16 @@ class MusicBuddyProvider(PluginProvider):
         self._descriptions: dict[str, tuple[str, str]] = {}
         self._unsubscribe: Callable[[], None] | None = None
         self._speaking: dict[str, asyncio.Task[None]] = {}
+        self._text_tasks: set[asyncio.Task[None]] = set()
         self._playing: dict[str, tuple[str, str] | None] = {}
         self._last_spoken: dict[str, tuple[str, str]] = {}
-        self._cleaned: set[str] = set()
         self._row_ids: dict[str, int] = {}
         self._row_sequence = 0
-        self._unregister_original_page: Callable[[], None] | None = None
+        self._view: str | None = None
+        self._view_lock = asyncio.Lock()
 
     async def loaded_in_mass(self) -> None:
-        """Register a static page without inheriting the provider page's opaque origin."""
-        self._unregister_original_page = self.mass.webserver.register_dynamic_route(
-            ORIGINAL_PAGE_ROUTE, serve_original_page, method="GET"
-        )
-
+        """Subscribe once MA has made the instance available."""
         self._unsubscribe = self.mass.subscribe(
             self._queue_event,
             (EventType.QUEUE_ADDED, EventType.QUEUE_ITEMS_UPDATED, EventType.QUEUE_UPDATED),
@@ -220,16 +217,20 @@ class MusicBuddyProvider(PluginProvider):
             self._observe(queue.queue_id)
 
     async def unload(self, is_removed: bool = False) -> None:
-        """Unregister the static original-page host when MA unloads the plugin."""
+        """Stop background work and forget the local UI on unload."""
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
-        for task in self._speaking.values():
+        tasks = (*self._speaking.values(), *self._text_tasks)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._speaking.values(), return_exceptions=True)
-        if self._unregister_original_page is not None:
-            self._unregister_original_page()
-            self._unregister_original_page = None
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._speaking.clear()
+        self._view = None
+        self._text_tasks.clear()
+        if is_removed:
+            self.mass.config.remove(self._settings_key)
+        await super().unload(is_removed)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """MA also resolves these entries before handle_async_init."""
@@ -251,21 +252,16 @@ class MusicBuddyProvider(PluginProvider):
             ConfigEntry(
                 key=CONF_BUDDY,
                 type=ConfigEntryType.BOOLEAN,
-                label="音乐搭子",
                 default_value=enabled,
-                description="为当前播放器开启音乐搭子。关闭后保留原有队列。",
             ),
             ConfigEntry(
                 key=CONF_VOICE,
                 type=ConfigEntryType.BOOLEAN,
-                label="语音播报",
                 default_value=spoken,
-                description="在支持混音的 Sendspin 播放器上播报歌曲解说。",
             ),
             ConfigEntry(
                 key=CONF_TIMBRE,
                 type=ConfigEntryType.STRING,
-                label="音色",
                 options=[ConfigValueOption(key, title) for key, title in voices.items()],
                 default_value=voice,
                 depends_on=CONF_VOICE,
@@ -273,15 +269,11 @@ class MusicBuddyProvider(PluginProvider):
             ConfigEntry(
                 key=CONF_CONSOLE,
                 type=ConfigEntryType.BOOLEAN,
-                label="网页控制台",
                 default_value=True,
-                description="允许打开音乐搭子网页。关闭后仍可在后台播报。",
             ),
             ConfigEntry(
                 key=CONF_NARRATION_HOSTS,
                 type=ConfigEntryType.STRING,
-                label="解说音频域名",
-                description="多个域名使用英文逗号分隔。",
                 default_value=DEFAULT_NARRATION_HOSTS,
                 required=False,
                 advanced=True,
@@ -333,7 +325,7 @@ class MusicBuddyProvider(PluginProvider):
     def _mirror(self, user: User, key: str, value: str | bool) -> None:
         # Queue control alone never grants write access to server options.
         if has_scope(user, Scope.CONFIG_PROVIDERS_WRITE) and self.config.get_value(key) != value:
-            self.mass.config.set_raw_provider_config_value(self.instance_id, key, value)
+            self._update_config_value(key, value)
 
     def _set_voice(self, user: User, voice: str | None) -> None:
         self._selected_voices[user.user_id] = voice
@@ -353,8 +345,19 @@ class MusicBuddyProvider(PluginProvider):
         hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
         return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
 
+    def _can_control(self, user: User | None, queue_id: str) -> bool:
+        """Recheck the physical player and user even for background callbacks."""
+        if not user or not has_scope(user, Scope.QUEUES_CONTROL):
+            return False
+        player_id = self.mass.player_queues.player_id_for(queue_id)
+        return has_player_access(user, player_id, self.mass.players.get_player(player_id))
+
     def _active_queue(self) -> PlayerQueue | None:
-        queues = [queue for queue in self.mass.player_queues.all_queues() if queue.available]
+        queues = [
+            queue
+            for queue in self.mass.player_queues.all_queues()
+            if queue.available and self._can_control(get_current_user(), queue.queue_id)
+        ]
         return (
             next((entry for entry in queues if entry.active), None)
             or next((entry for entry in queues if entry.items), None)
@@ -371,6 +374,11 @@ class MusicBuddyProvider(PluginProvider):
         items = self.mass.player_queues.items(queue.queue_id, limit=queue.items)
         tracks = []
         current = None
+        self._row_ids = {
+            item.queue_item_id: self._row_ids[item.queue_item_id]
+            for item in items
+            if item.queue_item_id in self._row_ids
+        }
         for position, item in enumerate(items):
             if self._ours(item):
                 continue
@@ -424,23 +432,42 @@ class MusicBuddyProvider(PluginProvider):
         """Dispatch the authenticated MA provider page requests."""
         if (user := get_current_user()) is None:
             raise web.HTTPUnauthorized
+        if not has_scope(user, Scope.QUEUES_CONTROL):
+            raise web.HTTPForbidden
         if not self.config.get_value(CONF_CONSOLE, True):
             message = "网页控制台已关闭。可在 MA 的音乐搭子插件设置中开启。"
             if path in {"", "original"}:
                 raise web.HTTPForbidden(text=message)
             return web.json_response({"error": message}, status=403)
-        if request.method == "GET" and path in {"", "original"}:
-            provider_path = request.path.rsplit("/", 1)[0] + "/"
-            # The trusted outer page can ask for device location; QQ still runs in an opaque frame.
-            # The fragment keeps the existing short-lived MA provider address out of HTTP requests.
-            raise web.HTTPFound(f"/qqmusic-musicbuddy/view#{provider_path}")
+        if request.method == "GET" and path in PAGE_ASSETS:
+            filename, mime = PAGE_ASSETS[path]
+            content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
+            return web.Response(text=content, content_type=mime, headers=PAGE_HEADERS)
+        if request.method == "GET" and path == "frame":
+            async with self._view_lock:
+                from .view import render_frame
+
+                try:
+                    self._view = self._view or await asyncio.to_thread(
+                        render_frame, Path(self.mass.storage_path)
+                    )
+                except (OSError, ValueError) as err:
+                    raise web.HTTPServiceUnavailable(text="Original view unavailable") from err
+            return web.Response(
+                text=self._view,
+                content_type="text/plain",
+                headers={"X-Content-Type-Options": "nosniff"},
+            )
         if request.method == "GET" and path == "state":
             if self._stations:
-                self.mass.create_task(
+                task = self.mass.create_task(
                     self._current_text(user),
                     task_id=f"{self.instance_id}.text.{user.user_id}",
                     abort_existing=False,
                 )
+                if task:
+                    self._text_tasks.add(task)
+                    task.add_done_callback(self._text_tasks.discard)
             return web.json_response(self._page_state(user))
         if request.method != "POST" or path not in {
             "chat",
@@ -838,33 +865,19 @@ class MusicBuddyProvider(PluginProvider):
         return enabled
 
     async def _queue_event(self, event: Any) -> None:
-        if self._pending and self._active_queue():
+        if self._pending:
             user = await self.mass.webserver.auth.get_user(self._pending)
             if user and self._pending == user.user_id and (accounts := self._accounts(user)):
-                self._toggle(user, {"account_id": accounts[0].instance_id, "enabled": True})
+                with user_auth_context(user):
+                    if self._active_queue():
+                        self._toggle(user, {"account_id": accounts[0].instance_id, "enabled": True})
         self._observe(str(event.object_id))
 
     def _observe(self, queue_id: str) -> None:
         """Follow MA playback after the page closes. Never change the underlying track."""
         controller = self.mass.player_queues
-        queue = controller.get(queue_id)
-        if not queue:
-            return
-        # Retire only our legacy speech placeholders. Never reorder a live buffer.
-        if queue_id not in self._cleaned and queue.items and queue.state == PlaybackState.IDLE:
-            items = controller.items(queue_id, limit=queue.items)
-            clean = [item for item in items if not self._ours(item)]
-            if len(clean) != len(items) and clean:
-                if queue.current_index is not None:
-                    position = sum(not self._ours(item) for item in items[: queue.current_index])
-                    queue.current_index = min(position, len(clean) - 1)
-                    queue.current_item = clean[queue.current_index]
-                    queue.index_in_buffer = None
-                    queue.next_item = clean[position + 1] if position + 1 < len(clean) else None
-                controller.update_items(queue_id, clean)
-            self._cleaned.add(queue_id)
         station = self._stations.get(queue_id)
-        if not station:
+        if not station or not (queue := controller.get(queue_id)):
             return
         item = queue.current_item
         voice = self._voice(station)
@@ -925,28 +938,27 @@ class MusicBuddyProvider(PluginProvider):
                 return
             # MA's generic announcement fallback pauses the music. Only use the
             # protocol that can duck the live stream while retaining all metadata.
-            protocol = self.mass.players._announces_in_place(player, None)
+            resolve = getattr(self.mass.players, "_announces_in_place", None)
+            protocol = resolve(player, None) if resolve else None
             if not protocol or protocol.provider.domain != "sendspin":
                 self.logger.info("No active Sendspin announcement mixer for this player")
                 return
-            with TemporaryDirectory(prefix="musicbuddy-") as tmp:
-                path = Path(tmp) / "speech.wav"
-                await asyncio.to_thread(_write_speech, path, pcm)
-                queue = controller.get(queue_id)
-                if (
-                    not queue
-                    or queue.state != PlaybackState.PLAYING
-                    or (
-                        not queue.current_item
-                        or queue.current_item.queue_item_id != target.queue_item_id
-                    )
-                ):
-                    return
+            queue = controller.get(queue_id)
+            if (
+                not queue
+                or queue.state != PlaybackState.PLAYING
+                or (
+                    not queue.current_item
+                    or queue.current_item.queue_item_id != target.queue_item_id
+                )
+            ):
+                return
+            async with _speech_source(pcm) as source:
                 audio = PlayerMedia(
                     uri=self.mass.streams.get_announcement_url(player.player_id),
                     media_type=MediaType.ANNOUNCEMENT,
                     custom_data={
-                        "announcement_url": str(path),
+                        "announcement_url": source,
                         "pre_announce": False,
                         "pre_announce_url": "",
                         "announce_player_id": protocol.protocol_id,
@@ -972,6 +984,8 @@ class MusicBuddyProvider(PluginProvider):
         mid = self._target(station, target)
         if not user or not mid:
             raise MusicBuddyError("Song no longer available")
+        if not self._can_control(user, target.queue_id):
+            raise MusicBuddyError("Player access revoked")
         account = self._account(user, station["account"])
         song_id = station["songs"].get(mid) or await account._resolve_song_id(mid)
         return build_client(account), song_id
