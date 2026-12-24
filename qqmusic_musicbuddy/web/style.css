@@ -13,6 +13,8 @@
 body { margin: 0; background: var(--background); color: var(--text); }
 main { width: min(100% - 32px, 960px); margin: 36px auto; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 22px; }
+.original-link { color: var(--accent); padding: 8px 0; }
 h1 { margin: 0 0 22px; font-size: clamp(1.55rem, 4vw, 2.1rem); letter-spacing: -.025em; }
 h2 { margin: 0; font-size: 1rem; }
 .panes { display: grid; grid-template-columns: minmax(0, 1fr) 255px; gap: 16px; align-items: start; }
@@ -44,7 +46,7 @@ input, select { border: 1px solid var(--line); background: var(--background); co
 input { flex: 1; min-width: 0; }
 button { cursor: pointer; border: 1px solid transparent; padding: 8px 15px;
   background: var(--accent); color: var(--background); font-weight: 650; }
-button.quiet { background: transparent; border-color: var(--line); color: var(--text); margin-bottom: 22px; }
+button.quiet { background: transparent; border-color: var(--line); color: var(--text); }
 button:disabled { cursor: default; opacity: .55; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 aside { padding: 16px; }
@@ -59,6 +61,8 @@ aside select { margin-bottom: 14px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 @media (max-width: 660px) {
   main { margin-top: 22px; }
+  header { align-items: flex-start; flex-direction: column; gap: 0; }
+  header h1 { margin-bottom: 8px; }
   .panes { grid-template-columns: 1fr; }
   #messages { max-height: 52vh; }
 }

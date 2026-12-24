@@ -31,6 +31,8 @@ from qqmusic_api.core.request import CgiRequest
 from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program, Song
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.auth import User
 
 CONF_TIMBRES = "timbres"
@@ -42,6 +44,22 @@ PAGE_ASSETS = {
     "style.css": ("style.css", "text/css"),
 }
 WEB_DIR = Path(__file__).with_name("web")
+ORIGINAL_PAGE_PATH = "/qqmusic-musicbuddy/original"
+ORIGINAL_PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; frame-src https://i2.y.qq.com; style-src 'unsafe-inline'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    ),
+    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(), microphone=()",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+async def serve_original_page(_request: web.Request) -> web.Response:
+    """Serve a static host for the public QQ page on its own origin."""
+    content = await asyncio.to_thread((WEB_DIR / "original.html").read_text, encoding="utf-8")
+    return web.Response(text=content, content_type="text/html", headers=ORIGINAL_PAGE_HEADERS)
 
 
 @dataclass
@@ -132,6 +150,19 @@ class MusicBuddyProvider(PluginProvider):
         """Initialize the transient state of the page."""
         self._conversations: dict[str, Conversation] = {}
         self._clips: dict[str, Clip] = {}
+        self._unregister_original_page: Callable[[], None] | None = None
+
+    async def loaded_in_mass(self) -> None:
+        """Register a static page without inheriting the provider page's opaque origin."""
+        self._unregister_original_page = self.mass.webserver.register_dynamic_route(
+            ORIGINAL_PAGE_PATH, serve_original_page, method="GET"
+        )
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """Unregister the static original-page host when MA unloads the plugin."""
+        if self._unregister_original_page is not None:
+            self._unregister_original_page()
+            self._unregister_original_page = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Configure QQ-native timbre IDs and narration CDN hosts."""

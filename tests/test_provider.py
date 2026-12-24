@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
@@ -18,6 +18,22 @@ from .harness import make_rig
 @pytest.fixture
 def rig(monkeypatch):
     return make_rig(monkeypatch)
+
+
+async def test_original_page_route_is_registered_and_removed_with_provider(rig):
+    unregister = Mock()
+    register = Mock(return_value=unregister)
+    rig.provider.mass.webserver = SimpleNamespace(register_dynamic_route=register)
+
+    await rig.provider.handle_async_init()
+    await rig.provider.loaded_in_mass()
+    register.assert_called_once_with(
+        rig.module.ORIGINAL_PAGE_PATH, rig.module.serve_original_page, method="GET"
+    )
+
+    await rig.provider.unload()
+    await rig.provider.unload()
+    unregister.assert_called_once_with()
 
 
 async def test_sdk_adapter_preserves_existing_auth_and_rpc_arguments(rig):

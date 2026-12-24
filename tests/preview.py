@@ -54,7 +54,7 @@ def preview(monkeypatch):
         else:
             response = await handler(request)
         response.headers["Content-Security-Policy"] = (
-            "sandbox allow-scripts allow-forms; frame-ancestors 'none'"
+            "sandbox allow-scripts allow-forms allow-popups allow-modals; frame-ancestors 'none'"
         )
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Cache-Control"] = "no-store"
@@ -81,6 +81,7 @@ def preview(monkeypatch):
     app = web.Application(middlewares=[policy])
     app.on_startup.append(start)
     app.router.add_get("/", home)
+    app.router.add_get(rig.module.ORIGINAL_PAGE_PATH, rig.module.serve_original_page)
     app.router.add_route("*", PAGE + "{tail:.*}", page)
     return app
 

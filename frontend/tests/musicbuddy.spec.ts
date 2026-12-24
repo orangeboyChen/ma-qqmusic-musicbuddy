@@ -1,5 +1,22 @@
 import {expect, test} from "@playwright/test";
 
+test("opens the official frame on its own origin from the sandboxed provider page", async ({page}) => {
+  const official = "https://i2.y.qq.com/n3/wk_v20/entry/index/ai_radio";
+  await page.route(official, async (route) => {
+    await route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: `<p>等待加载</p><script>localStorage.setItem("fixture", "ready");
+        document.querySelector("p").textContent = "原版页面已加载";</script>`,
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("link", {name: "打开 QQ 音乐原版"}).click();
+  await expect(page).toHaveURL(/\/qqmusic-musicbuddy\/original$/);
+  const frame = page.locator("iframe[title='QQ 音乐搭子原版']");
+  await expect(frame).toHaveAttribute("src", official);
+  await expect(frame.contentFrame().getByText("原版页面已加载")).toBeVisible();
+});
+
 test("chat stays in the same session and queues recommendations with the chosen voice", async ({page}) => {
   await page.goto("/");
   await expect(page.getByRole("note")).toContainText("模拟");
