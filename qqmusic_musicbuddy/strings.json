@@ -24,6 +24,10 @@
     "narration_hosts": {
       "label": "Narration domains",
       "description": "Comma-separated QQ narration domains."
+    },
+    "weather_city": {
+      "label": "Weather city",
+      "description": "Enter a city such as Shenzhen to fetch weather without browser location permission. Leave blank to use browser location or choose a city in the page."
     }
   }
 }

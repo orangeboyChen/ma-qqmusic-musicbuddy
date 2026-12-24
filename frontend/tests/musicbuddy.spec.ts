@@ -12,6 +12,9 @@ async function originalFixture(page: Page) {
 
 test.beforeEach(async ({request}) => {
   expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
+  expect((await request.post("/fixture/weather-city", {data: {city: ""}})).ok()).toBeTruthy();
+  expect((await request.post("/provider_page/local-preview/player", {data: {queue_id: "speaker"}})).ok()).toBeTruthy();
+  expect((await request.post("/provider_page/local-preview/enabled", {data: {account_id: "qq-test", enabled: true}})).ok()).toBeTruthy();
 });
 
 for (const [code, expected] of [
@@ -156,6 +159,44 @@ test("player picker works as a mobile sheet and switches only the controlled que
   await expect(original.getByRole("button", {name: "切换播放器，当前：卧室 · 小爱音箱"})).toBeVisible();
 });
 
+test("configured city loads weather without touching browser location", async ({page, request}) => {
+  await request.post("/fixture/weather-city", {data: {city: "深圳"}});
+  await originalFixture(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "geolocation", {value: {
+      getCurrentPosition: () => { throw new Error("Configured city must not request location"); },
+    }});
+  });
+  const weather = page.waitForRequest((entry) => entry.url().endsWith("/weather"));
+  await page.goto("/");
+  expect((await weather).postDataJSON()).toMatchObject({city: "", account_id: "qq-test"});
+  expect((await weather).postDataJSON()).not.toHaveProperty("latitude");
+  await expect(page.frameLocator("#original").getByText("深圳 晴 18°C")).toBeVisible();
+  await expect(page.getByRole("status")).toBeHidden();
+  await expect(page).toHaveURL(/\/provider_page\/local-preview\/$/);
+});
+
+for (const width of [1280, 393]) {
+  test(`disabled MusicBuddy locks the draft and restores it at width ${String(width)}`, async ({page}) => {
+    await originalFixture(page);
+    await page.setViewportSize({width, height: 852});
+    await page.goto("/");
+    const original = page.frameLocator("#original");
+    if (width < 721) await page.getByRole("button", {name: "打开聊天"}).click();
+    const input = original.getByRole("textbox", {name: "聊天消息"});
+    await input.fill("保留这段草稿");
+    await original.getByRole("switch", {name: "音乐搭子"}).click();
+    await expect(input).toBeDisabled();
+    await expect(input).toHaveAttribute("placeholder", "请先打开右上角的音乐搭子开关");
+    await expect(original.getByText("请先打开右上角的音乐搭子开关", {exact: true})).toBeVisible();
+    await expect(original.getByRole("button", {name: "提交原版消息"})).toBeDisabled();
+    await original.getByRole("switch", {name: "音乐搭子"}).click();
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("保留这段草稿");
+    await expect(original.getByRole("button", {name: "提交原版消息"})).toBeEnabled();
+  });
+}
+
 test("location helper rejects external return addresses and reports denied permission", async ({page}) => {
   await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("https://example.com/"));
   await expect(page.getByRole("button", {name: "允许浏览器获取位置"})).toBeDisabled();
@@ -236,6 +277,8 @@ const fixtureRuntime = `
         };
         weather.onclick = () => lookupWeather('北京');
         location.onclick = () => lookupWeather('');
+        root.dataset.weatherAuthorized = window.localStorage.getItem("ai_radio_weather_authorized") || "0";
+        if (root.dataset.weatherAuthorized === "1") void lookupWeather('');
       };
     }}]);
   };

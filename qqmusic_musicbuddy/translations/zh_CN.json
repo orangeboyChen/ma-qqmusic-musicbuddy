@@ -24,6 +24,10 @@
     "narration_hosts": {
       "label": "解说音频域名",
       "description": "多个域名使用英文逗号分隔。"
+    },
+    "weather_city": {
+      "label": "天气城市",
+      "description": "例如深圳或上海。填写后直接查询该城市天气，无需浏览器定位授权；留空则使用定位或在网页选择城市。"
     }
   }
 }

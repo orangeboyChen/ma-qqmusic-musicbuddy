@@ -152,6 +152,23 @@ def preview(monkeypatch):
             return web.Response(text=(rig.module.WEB_DIR / name).read_text(encoding="utf-8"))
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
+    async def configure_weather(request):
+        from music_assistant_models.config_entries import ProviderConfig
+
+        city = (await request.json()).get("city", "")
+        entries = await rig.provider.get_config_entries()
+        config = ProviderConfig.parse(
+            entries,
+            {
+                "type": "plugin",
+                "domain": "qqmusic_musicbuddy",
+                "instance_id": "musicbuddy-test",
+                "values": {"weather_city": city},
+            },
+        )
+        await rig.provider.update_config(config, {"values/weather_city"})
+        return web.json_response({"city": rig.provider._weather_city()})
+
     async def in_app(_request):
         return web.Response(
             content_type="text/html",
@@ -185,6 +202,7 @@ def preview(monkeypatch):
     rig.provider.mass.storage_path = environ.get("MUSICBUDDY_VIEW_DIR", "/nonexistent")
     app.router.add_get("/musicbuddy/location/", rig.provider._location_page)
     app.router.add_get("/musicbuddy/location/location.js", rig.provider._location_page)
+    app.router.add_post("/fixture/weather-city", configure_weather)
     app.router.add_get("/in-app", in_app)
     app.router.add_get("/assets/musicbuddy/{asset}", trusted)
     app.router.add_get("/", home)

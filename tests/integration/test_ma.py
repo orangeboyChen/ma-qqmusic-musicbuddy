@@ -50,8 +50,20 @@ async def test_community_provider_boot(tmp_path):
             "web_console",
             "timbre",
             "voice_enabled",
+            "weather_city",
         }
         await buddy.handle_async_init()
+        weather_config = ProviderConfig.parse(
+            entries,
+            {
+                "type": "plugin",
+                "domain": manifest.domain,
+                "instance_id": "musicbuddy-smoke",
+                "values": {"weather_city": "深圳"},
+            },
+        )
+        await buddy.update_config(weather_config, {"values/weather_city"})
+        assert buddy._weather_city() == "深圳"
         try:
             await buddy.loaded_in_mass()
             helper_response = await buddy._location_page(

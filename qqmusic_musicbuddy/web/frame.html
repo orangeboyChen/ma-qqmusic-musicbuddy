@@ -21,9 +21,6 @@
     .ai_radio_page .ai_radio_companion_story_dialog.is_classic {
       background-color: rgba(255, 255, 255, .10);
     }
-    body[data-roles-unavailable] .ai_radio_companion_role_dialog::after {
-      content: "QQ 音乐暂未返回陪伴角色。"; display: block; padding: 16px 20px; color: rgba(255, 255, 255, .85);
-    }
     #mb-switch {
       all: unset; display: inline-flex; align-items: center; justify-content: center;
       height: 36px; gap: 9px; padding: 0 10px; margin-right: 6px; color: #fff;
@@ -42,6 +39,17 @@
     #mb-switch:disabled { opacity: .65; }
     #js_app :is(.ai_radio_top_actions,.ai_radio_companion_top_actions) { align-items: center; }
     #js_app:has(#mb-switch[aria-checked="false"]) .ai_radio_dialog_input { opacity: .6; }
+    #js_app .ai_radio_top_action_companion_role,
+    #js_app .ai_radio_companion_top_action_companion_role,
+    #js_app .ai_radio_companion_role_dialog { display: none !important; }
+    #js_app form.mb-chat-disabled { opacity: .65; }
+    #js_app form.mb-chat-disabled input,
+    #js_app form.mb-chat-disabled textarea { color: transparent !important; -webkit-text-fill-color: transparent !important; }
+    #js_app form.mb-chat-disabled :is(input,textarea)::placeholder { color: transparent !important; -webkit-text-fill-color: transparent !important; }
+    #js_app .mb-chat-lock { position: absolute; inset: 0; display: flex; align-items: center;
+      padding: 0 16px; font: 13px/1.5 "PingFang SC", system-ui, sans-serif; color: #ffffffb3;
+      pointer-events: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    #js_app form:not(.mb-chat-disabled) .mb-chat-lock { display: none; }
     #mb-player-selector {
       all: unset; display: inline-flex; align-items: center; gap: 7px; align-self: flex-start;
       max-width: calc(100% - 20px); margin-top: 10px; padding: 7px 10px;
@@ -95,6 +103,10 @@
       #mb-players .mb-player-option { padding: 16px 14px; }
     }
     @media (min-width: 721px) {
+      #js_app .ai_radio_page { --ai-radio-classic-popup-top: 92px; }
+      #js_app .ai_radio_content { padding-top: 28px; }
+      #js_app .ai_radio_top_actions { top: 28px; }
+      #js_app .ai_radio_companion_top_actions { margin-top: 28px; }
       #js_app .ai_radio_page:has(.ai_radio_location_card.is_unauthorized) .ai_radio_reason[aria-hidden="false"] {
         margin-top: 88px;
       }

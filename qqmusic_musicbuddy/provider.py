@@ -52,6 +52,7 @@ CONF_BUDDY = "musicbuddy_enabled"
 CONF_CONSOLE = "web_console"
 CONF_VOICE = "voice_enabled"
 CONF_TIMBRE = "timbre"
+CONF_WEATHER_CITY = "weather_city"
 CONF_NARRATION_HOSTS = "narration_hosts"
 # QQ Music for Mac 11.12.0 encodes cv as major * 10000 + minor * 100 + patch.
 MAC_CHAT_COMM = {"ct": 6, "cv": 111200, "platform": "wk_v17"}
@@ -314,6 +315,12 @@ class MusicBuddyProvider(PluginProvider):
                 default_value=True,
             ),
             ConfigEntry(
+                key=CONF_WEATHER_CITY,
+                type=ConfigEntryType.STRING,
+                default_value="",
+                required=False,
+            ),
+            ConfigEntry(
                 key=CONF_NARRATION_HOSTS,
                 type=ConfigEntryType.STRING,
                 default_value=DEFAULT_NARRATION_HOSTS,
@@ -482,6 +489,10 @@ class MusicBuddyProvider(PluginProvider):
             "playing": queue.state == PlaybackState.PLAYING,
         }
 
+    def _weather_city(self) -> str:
+        city = self.config.get_value(CONF_WEATHER_CITY, "")
+        return city.strip()[:80] if isinstance(city, str) else ""
+
     def _page_state(self, user: User) -> dict[str, Any]:
         voices = DEFAULT_VOICES
         selected = self._active_queue()
@@ -495,6 +506,7 @@ class MusicBuddyProvider(PluginProvider):
                 }
                 for queue in self._visible_queues(user)
             ],
+            "weather_city": self._weather_city(),
             "selected_player": selected.queue_id
             if selected
             else self._queue_selections.get(user.user_id),
@@ -654,6 +666,8 @@ class MusicBuddyProvider(PluginProvider):
             if not isinstance(operation, str) or not isinstance(cursor, str) or len(cursor) > 512:
                 raise web.HTTPBadRequest(text="Invalid companion request.")
             try:
+                if operation == "config":
+                    return await _json_response({"skins": [], "scenes": [], "skinLevels": []})
                 account = self._account(user, data.get("account_id"))
                 response = await build_client(account).companion(operation, cursor)
                 return await _json_response(response)
@@ -707,7 +721,7 @@ class MusicBuddyProvider(PluginProvider):
         city = data.get("city")
         if not isinstance(city, str) or len(city) > 80:
             raise MusicBuddyError("请选择有效的城市。")
-        if city := city.strip():
+        if city := city.strip() or self._weather_city():
             try:
                 weather = await build_client(account).weather(city)
                 if weather.get("Phenomena") and weather.get("Temperature"):

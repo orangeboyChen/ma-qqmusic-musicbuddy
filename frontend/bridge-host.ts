@@ -82,10 +82,10 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
   switch (message.action) {
     case "state":
     case "player": {
-      const {queue, selected_voice, enabled, players, selected_player} = message.action === "player"
+      const {queue, selected_voice, enabled, players, selected_player, weather_city} = message.action === "player"
         ? await api.selectPlayer(message.queueId) : await api.load();
       return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice,
-        players, selectedPlayer: selected_player};
+        players, selectedPlayer: selected_player, weatherCity: weather_city ?? ""};
     }
     case "enable":
       return api.enable(message.enabled, select.value);
@@ -102,8 +102,12 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
       return api.hints(message.turn);
     case "voice":
       return api.setVoice(message.voice);
-    case "weather":
-      return api.weather(message.city, select.value, message.city ? undefined : await deviceLocation());
+    case "weather": {
+      if (message.city.trim()) return api.weather(message.city, select.value);
+      const {weather_city} = await api.load();
+      if (weather_city?.trim()) return api.weather("", select.value);
+      return api.weather("", select.value, await deviceLocation());
+    }
     case "transport":
       return api.transport(message.item, message.seek, select.value, message.songId, message.title);
     case "companion":

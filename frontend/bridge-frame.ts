@@ -1,9 +1,10 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
+import {bindChatAvailability} from "./chat";
 import {playerPicker} from "./players";
 import {bindPhoneView} from "./mobile";
 import type {PlayerChoice, PlayerSnapshot, Weather} from "./api";
 
-type FrameState = {players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type FrameState = {weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
 type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
   {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
@@ -37,9 +38,9 @@ const companionModule = "music.modio.ModioCompanion";
 const entryId = "ma-musicbuddy-bridge";
 const maQueueSongType = -1;
 
-function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
+function isolatedStorage(weatherCity: string): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
   const items = new Map<string, string>();
-  if (document.querySelector('meta[name="mb-location-approved"]')) {
+  if (weatherCity || document.querySelector('meta[name="mb-location-approved"]')) {
     items.set("ai_radio_weather_authorized", "1");
   }
   return {
@@ -211,17 +212,18 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       return {code: 0, data: {timbres}};
     }
     if (module === companionModule) {
-      const operation = method === "GetCompanionConfig" ? "config" : method === "GetCompanionSongHistory" ? "songs" :
+      if (method === "GetCompanionConfig") {
+        return {code: 0, data: {skins: [], scenes: [], skinLevels: []}};
+      }
+      const operation = method === "GetCompanionSongHistory" ? "songs" :
         method === "GetCompanionStory" ? "story" : undefined;
       if (operation) {
         try {
           const data = await send<Record<string, unknown>>({
             action: "companion", operation, cursor: typeof param.cursor === "string" ? param.cursor : "",
           });
-          if (operation === "config") delete document.body.dataset.rolesUnavailable;
           return {code: 0, data};
         } catch (error) {
-          if (operation === "config") document.body.dataset.rolesUnavailable = "true";
           return {code: -1, msg: error instanceof Error ? error.message : "陪伴内容暂不可用。"};
         }
       }
@@ -259,6 +261,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const next = await send<FrameState>({action: "player", queueId});
     revision++;
     Object.assign(state, next);
+    document.dispatchEvent(new Event("musicbuddy:enabled"));
     adopt(next.queue);
     document.getElementById("mb-switch")?.setAttribute("aria-checked", String(next.enabled));
     for (const listener of listeners) listener(playerState());
@@ -279,8 +282,9 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       if (refreshing || document.hidden) return;
       refreshing = true;
       const started = revision;
-      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer}) => {
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity}) => {
         if (started !== revision) return;
+        state.weatherCity = weatherCity;
         state.players = players;
         state.selectedPlayer = selectedPlayer;
         picker.refresh();
@@ -288,6 +292,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         if (toggle instanceof HTMLButtonElement && !toggle.disabled) {
           state.enabled = enabled;
           toggle.setAttribute("aria-checked", String(enabled));
+          document.dispatchEvent(new Event("musicbuddy:enabled"));
         }
         const voiceChanged = selectedVoice !== state.selectedVoice;
         state.selectedVoice = selectedVoice;
@@ -397,6 +402,8 @@ async function mount(root: HTMLElement) {
   const send = client(await connect());
   const state = await send<FrameState>({action: "state"});
   const bridge = adapters(send, state);
+  const refreshChat = bindChatAvailability(root, () => state.enabled);
+  document.addEventListener("musicbuddy:enabled", refreshChat);
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.id = "mb-switch";
@@ -408,6 +415,7 @@ async function mount(root: HTMLElement) {
     try {
       const {enabled} = await send<{enabled: boolean}>({action: "enable", enabled: !state.enabled});
       state.enabled = enabled;
+      refreshChat();
       toggle.setAttribute("aria-checked", String(enabled));
       if (enabled && document.body.dataset.empty) window.parent.postMessage("mb:reload", "*");
     } finally {
@@ -416,6 +424,7 @@ async function mount(root: HTMLElement) {
   };
   let role: boolean | undefined;
   const attach = () => {
+    refreshChat();
     const companion = !!root.querySelector(".ai_radio_page_companion");
     if (role !== companion) {
       role = companion;
@@ -425,11 +434,11 @@ async function mount(root: HTMLElement) {
     const bar = root.querySelector(".ai_radio_top_actions, .ai_radio_companion_top_actions");
     if (bar && toggle.parentElement !== bar) bar.append(toggle);
   };
-  new MutationObserver(attach).observe(root, {childList: true, subtree: true});
+  new MutationObserver(attach).observe(root, {childList: true, subtree: true, attributes: true, attributeFilter: ["class"]});
 
   // QQ's browser helpers expect storage. The sandbox only gets temporary, empty stores.
   for (const name of ["localStorage", "sessionStorage"]) {
-    Object.defineProperty(window, name, {value: isolatedStorage()});
+    Object.defineProperty(window, name, {value: isolatedStorage(state.weatherCity)});
   }
   Object.defineProperty(document, "cookie", {get: () => "", set() { /* This frame has no cookies. */ }});
   Object.defineProperty(navigator, "serviceWorker", {value: undefined});

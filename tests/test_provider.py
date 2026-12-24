@@ -520,3 +520,44 @@ async def test_player_selection_rechecks_access_and_never_falls_back_when_offlin
     assert [p["id"] for p in rig.provider._page_state(rig.user)["players"]] == ["speaker"]
     with pytest.raises(MusicBuddyError, match="权限"):
         rig.provider._select_player(rig.user, "bedroom")
+
+
+async def test_weather_city_setting_avoids_location_and_can_be_cleared(rig, monkeypatch):
+    await rig.provider.handle_async_init()
+    entries = await rig.provider.get_config_entries()
+    entry = next(entry for entry in entries if entry.key == "weather_city")
+    assert entry.default_value == "" and not entry.required
+    buddy = SimpleNamespace(
+        weather=AsyncMock(return_value={"AreaName": "深圳", "Phenomena": "晴", "Temperature": "24"})
+    )
+    monkeypatch.setattr(rig.module, "build_client", lambda _: buddy)
+    location = AsyncMock()
+    monkeypatch.setattr(rig.module, "location_weather", location)
+    config = rig.module.ProviderConfig.parse(
+        entries,
+        {
+            "type": "plugin",
+            "domain": "qqmusic_musicbuddy",
+            "instance_id": "musicbuddy-test",
+            "values": {"weather_city": " 深圳 "},
+        },
+    )
+    await rig.provider.update_config(config, {"values/weather_city"})
+    assert rig.provider._page_state(rig.user)["weather_city"] == "深圳"
+    assert (await rig.provider._weather(rig.account, {"city": ""}))["AreaName"] == "深圳"
+    buddy.weather.assert_awaited_once_with("深圳")
+    location.assert_not_awaited()
+    await rig.provider._weather(rig.account, {"city": "上海"})
+    buddy.weather.assert_awaited_with("上海")
+    blank = rig.module.ProviderConfig.parse(
+        entries,
+        {
+            "type": "plugin",
+            "domain": "qqmusic_musicbuddy",
+            "instance_id": "musicbuddy-test",
+            "values": {},
+        },
+    )
+    await rig.provider.update_config(blank, {"values/weather_city"})
+    with pytest.raises(MusicBuddyError, match="授权浏览器定位"):
+        await rig.provider._weather(rig.account, {"city": ""})

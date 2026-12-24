@@ -12,6 +12,7 @@ export type PlayerSnapshot = z.output<typeof queue>;
 const player = z.object({id: z.string(), name: z.string(), available: z.boolean(), playing: z.boolean()});
 export type PlayerChoice = z.output<typeof player>;
 const pageState = z.object({
+  weather_city: z.optional(z.string()),
   players: z.array(player), selected_player: z.nullable(z.string()),
   accounts: z.array(option), enabled: z.optional(z.boolean()),
   voices: z.array(option),
