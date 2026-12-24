@@ -46,6 +46,36 @@ async def test_sdk_adapter_preserves_existing_auth_and_rpc_arguments(rig):
     assert request.param == {"timbre_id": "voice"}
 
 
+async def test_weather_relays_device_location_and_city_without_using_server_ip(rig, monkeypatch):
+    rig.provider.mass.http_session = object()
+    buddy = SimpleNamespace(
+        weather=AsyncMock(side_effect=MusicBuddyError("QQ weather unavailable"))
+    )
+    city = AsyncMock(return_value={"AreaName": "北京", "Temperature": "18"})
+    location = AsyncMock(return_value={"AreaName": "深圳", "Temperature": "24"})
+    monkeypatch.setattr(rig.module, "build_client", lambda _account: buddy)
+    monkeypatch.setattr(rig.module, "city_weather", city)
+    monkeypatch.setattr(rig.module, "location_weather", location)
+
+    async def weather(**data):
+        request = SimpleNamespace(
+            method="POST",
+            content_type="application/json",
+            content_length=64,
+            json=AsyncMock(return_value={"account_id": rig.account.instance_id, **data}),
+        )
+        return await rig.provider.handle_page_request(request, "weather")
+
+    assert json.loads((await weather(city="北京")).text)["AreaName"] == "北京"
+    buddy.weather.assert_awaited_once_with("北京")
+    city.assert_awaited_once_with(rig.provider.mass.http_session, "北京")
+    response = await weather(city="", latitude=22.54, longitude=114.06)
+    assert response.status == 200
+    assert json.loads(response.text)["AreaName"] == "深圳"
+    location.assert_awaited_once_with(rig.provider.mass.http_session, 22.54, 114.06)
+    assert (await weather(city="")).status == 400
+
+
 async def test_chat_page_keeps_session_and_enqueues_selected_original_voice(rig, monkeypatch):
     await rig.provider.handle_async_init()
     buddy = SimpleNamespace(
@@ -67,11 +97,12 @@ async def test_chat_page_keeps_session_and_enqueues_selected_original_voice(rig,
     async def route(request):
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
+    app.router.add_get("/qqmusic-musicbuddy/{asset}", rig.module.serve_original_page)
     app.router.add_route("*", "/{tail:.*}", route)
     async with TestClient(TestServer(app)) as http:
         page = await http.get("/")
         assert page.ok and 'id="original"' in await page.text()
-        assert (await http.get("/bridge-host.js")).ok
+        assert (await http.get("/qqmusic-musicbuddy/bridge-host.js")).ok
         state = await (await http.get("/state")).json()
         assert state["voices"][1] == {"name": "晋一", "id": "timbre_jinyi"}
         for prompt in ("你好", "推荐一首"):

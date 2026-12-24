@@ -11,6 +11,7 @@ from qqmusic_musicbuddy import client
 from qqmusic_musicbuddy.client import (
     ASSISTANT_MODULE,
     NARRATION_MODULE,
+    WEATHER_MODULE,
     MusicBuddy,
     MusicBuddyError,
 )
@@ -68,6 +69,24 @@ async def test_new_conversation_can_chat_without_recommending_any_songs():
     assert program.session_id == "new"
     assert program.reply == "午安。"
     assert program.songs == ()
+
+
+async def test_complete_initial_reply_keeps_original_track_item_id():
+    marker_data = {"type": 0, "items": [{"itemId": 31, "mainText": "轻音乐"}]}
+    encoded = base64.urlsafe_b64encode(json.dumps(marker_data).encode()).decode().rstrip("=")
+    reply = f'试试这首。<music-content data="{encoded}"/>'
+    call = AsyncMock(return_value={"sessionID": "new", "respMsg": chunk(0, reply, True)})
+    program = await MusicBuddy(call).chat(None, "来点轻音乐")
+    assert program.reply == "试试这首。"
+    assert [(song.id, song.title) for song in program.songs] == [(31, "轻音乐")]
+    assert call.await_count == 1
+
+
+async def test_weather_uses_native_city_and_public_fields():
+    weather = {"AreaName": "北京", "Phenomena": "晴", "Temperature": "18"}
+    call = AsyncMock(return_value={"rsp": {**weather, "extra": {}}})
+    assert await MusicBuddy(call).weather("北京") == weather
+    call.assert_awaited_once_with(WEATHER_MODULE, "GetWeather", {"CityName": "北京"})
 
 
 async def test_poll_cursor_only_advances_after_new_data(monkeypatch):

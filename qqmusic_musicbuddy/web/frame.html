@@ -10,12 +10,13 @@
   <link rel="stylesheet" href="https://music-file6.y.qq.com/cosmetic/css/pc-css/skin_deep_default.css">
   <style>
     html { background: #272139; }
-    body { min-height: 100vh; margin: 0; color: #fff;
+    body { min-height: 100vh; margin: 0; color: #fff; overflow: hidden;
       background: radial-gradient(ellipse at 86% 61%, #4a3c44 0%, transparent 62%),
         linear-gradient(153deg, #251f38 0%, #2a2339 48%, #3a302f 100%); }
-    #js_app { min-height: 100vh; }
-    .ai_radio_page .ai_radio_location_button,
-    .ai_radio_page .ai_radio_location_card { display: none; }
+    body::before { content: ""; position: fixed; inset: -15%; pointer-events: none;
+      background: var(--current-cover, none) center / cover no-repeat;
+      filter: blur(90px) saturate(1.25) brightness(.56); opacity: .8; }
+    #js_app { position: relative; min-height: 100vh; }
     .ai_radio_page .ai_radio_companion_story_dialog.is_classic {
       background-color: rgba(255, 255, 255, .10);
     }

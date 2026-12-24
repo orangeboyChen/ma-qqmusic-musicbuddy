@@ -30,6 +30,9 @@ class FixtureBuddy:
         # The fake MA queue records the stream reference without fetching audio.
         return Narration("模拟播报", ("https://media.qq.com/fixture.mp3",), monotonic() + 120)
 
+    async def weather(self, city):
+        return {"AreaName": city, "Phenomena": "晴", "Temperature": "18"}
+
 
 def preview(monkeypatch):
     """Expose the plugin under a sandboxed provider-page path."""
@@ -38,6 +41,12 @@ def preview(monkeypatch):
         item_id=song_id, name=f"测试曲目 {song_id}", available=True
     )
     rig.module.build_client = lambda account: FixtureBuddy()
+
+    async def fixture_location(_http, _latitude, _longitude):
+        return {"AreaName": "北京", "Phenomena": "晴", "Temperature": "18"}
+
+    rig.provider.mass.http_session = None
+    monkeypatch.setattr(rig.module, "location_weather", fixture_location)
 
     @web.middleware
     async def policy(request, handler):

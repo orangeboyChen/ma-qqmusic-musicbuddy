@@ -17,6 +17,12 @@ const pageState = z.object({
 });
 
 const song = z.object({id: z.int(), title: z.string()});
+const weather = z.object({
+  AreaName: z.optional(z.string()), Phenomena: z.optional(z.string()),
+  Temperature: z.optional(z.string()), PhenomenaIcon: z.optional(z.string()),
+});
+export type Weather = z.output<typeof weather>;
+export type Coordinates = {latitude: number; longitude: number};
 const reply = z.object({
   turn: z.string(),
   reply: z.string(),
@@ -28,14 +34,19 @@ const serverError = z.object({error: z.string()});
 async function request<T>(
   path: string,
   schema: z.ZodMiniType<T>,
-  body?: Record<string, string | boolean | null>,
+  body?: Record<string, string | number | boolean | null>,
 ): Promise<T> {
+  const providerPath = window.location.hash.slice(1);
+  if (!/^\/provider_page\/[A-Za-z0-9_-]+\/$/.test(providerPath)) {
+    throw new Error("请从 Music Assistant 的插件菜单打开 QQ 音乐搭子。");
+  }
   const response = await fetch(
-    `./${path}`,
+    providerPath + path,
     body === undefined
-      ? undefined
+      ? {credentials: "omit"}
       : {
           method: "POST",
+          credentials: "omit",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify(body),
         },
@@ -63,5 +74,8 @@ export const api = {
   },
   setVoice(voice: string | null) {
     return request("voice", z.object({voice: z.nullable(z.string())}), {voice});
+  },
+  weather(city: string, accountId: string, coordinates?: Coordinates) {
+    return request("weather", weather, {city, account_id: accountId, ...coordinates});
   },
 };

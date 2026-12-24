@@ -1,10 +1,10 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
-import type {PlayerSnapshot} from "./api";
+import type {PlayerSnapshot, Weather} from "./api";
 
 type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
-type Reply = {turn: string; reply: string};
+type Reply = {turn: string; reply: string; songs: Array<{id: number; title: string}>};
 type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean} |
-  {action: "voice"; voice: string | null};
+  {action: "voice"; voice: string | null} | {action: "weather"; city: string};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
 type StateListener = (data: object) => void;
@@ -48,7 +48,7 @@ function connect(): Promise<MessagePort> {
     }, 5000);
     function receive(event: MessageEvent<unknown>) {
       const port = event.ports[0];
-      if (event.source !== window.parent || event.origin !== "null" ||
+      if (event.source !== window.parent || event.origin !== new URL(document.URL).origin ||
           event.data !== "musicbuddy:connect" || !port) return;
       window.clearTimeout(timer);
       window.removeEventListener("message", receive);
@@ -94,6 +94,19 @@ function loadScript(url: string): Promise<void> {
   });
 }
 
+function originalReply(result: Reply) {
+  if (!result.songs.length) {
+    if (/(找到|挑选|推荐).{0,24}(歌曲|音乐|曲目)|请升级至最新版QQ音乐/.test(result.reply)) {
+      return `${result.reply}\n\n本轮未收到可显示的曲目。`;
+    }
+    return result.reply;
+  }
+  const items = result.songs.map((song) => ({ID: String(song.id), itemId: song.id, mainText: song.title}));
+  const bytes = new TextEncoder().encode(JSON.stringify({type: 0, items}));
+  const data = btoa(String.fromCharCode(...bytes));
+  return `${result.reply}\n<music-content data="${data}"/>`;
+}
+
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
   async function service({module, method, param = {}}: ServiceCall) {
     if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
@@ -105,7 +118,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           code: 0,
           data: {
             retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
-            respMsg: {text: result.reply, msgId: result.turn, chunkIdx: 0, isLastChunk: 1},
+            respMsg: {text: originalReply(result), msgId: result.turn, chunkIdx: 0, isLastChunk: 1},
           },
         };
       } catch (error) {
@@ -113,6 +126,14 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       }
     }
     if (module === assistant && method === "GetHint") return {code: 0, data: {retCode: 0, hints: []}};
+    if (module === "music.modio.ModioWeather" && method === "GetWeather" && typeof param.CityName === "string") {
+      try {
+        const data = await send<Weather>({action: "weather", city: param.CityName});
+        return {code: 0, data};
+      } catch (error) {
+        return {code: -1, msg: error instanceof Error ? error.message : "天气请求失败。"};
+      }
+    }
     if (module === "music.modio.ModioTTS" && method === "GetTimbreList") {
       return {code: 0, data: {timbres: []}};
     }
@@ -130,10 +151,14 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
 
   function playerState() {
     const {tracks, current_id, elapsed, playing} = state.queue;
-    const songList = tracks.map((track) => ({
-      id: track.id, name: track.title, singer: track.artist, imgUrl: track.cover, type: 0,
-    }));
     const index = tracks.findIndex((track) => track.id === current_id);
+    const cover = tracks[index]?.cover;
+    const currentCover = cover ? new URL(cover, window.location.origin).href : "";
+    document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
+    const songList = tracks.map((track) => ({
+      id: track.id, name: track.title, singer: track.artist,
+      imgUrl: track.cover ? new URL(track.cover, window.location.origin).href : "", type: 0,
+    }));
     return {
       cmd: 3, songList, status: playing ? 1 : 0, currentSongInfo: songList[index],
       playProgress: {currentTime: elapsed * 1000, totalDuration: (tracks[index]?.duration ?? 0) * 1000},

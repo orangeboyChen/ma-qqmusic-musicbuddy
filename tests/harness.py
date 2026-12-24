@@ -60,7 +60,12 @@ def make_rig(monkeypatch):
     provider_module = importlib.import_module("qqmusic_musicbuddy.provider")
     account = QQSource()
     items = [
-        SimpleNamespace(name="测试曲目 A", media_item=None, image=None, duration=165),
+        SimpleNamespace(
+            name="测试曲目 A",
+            media_item=None,
+            image=SimpleNamespace(provider="fixture", path="cover.png"),
+            duration=165,
+        ),
         SimpleNamespace(name="测试曲目 B", media_item=None, image=None, duration=230),
     ]
     player = SimpleNamespace(
@@ -81,6 +86,7 @@ def make_rig(monkeypatch):
     )
     mass = SimpleNamespace(
         player_queues=queues,
+        metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, _path: "fixture-cover"),
         get_providers_for_user=lambda user: [account],
     )
     manifest = ProviderManifest.from_json(

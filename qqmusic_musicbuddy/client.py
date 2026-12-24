@@ -15,6 +15,7 @@ from uuid import uuid4
 
 ASSISTANT_MODULE = "music.aiAssistant.AiAssistantCtrlCenter"
 NARRATION_MODULE = "music.modio.ModioSong"
+WEATHER_MODULE = "music.modio.ModioWeather"
 MUSIC_CONTENT = re.compile(r'<music-content\b[^>]*\bdata="([^"]*)"[^>]*/>')
 MAX_POLL_SECONDS = 30
 POLL_INTERVAL = 0.5
@@ -69,25 +70,30 @@ def _check_code(payload: dict[str, Any], key: str, operation: str) -> None:
 
 def _song_marker(encoded: str) -> tuple[Song, ...]:
     try:
-        result = json.loads(base64.b64decode(encoded, validate=True))
+        padded = encoded + "=" * (-len(encoded) % 4)
+        result = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
     except (binascii.Error, ValueError) as err:
         raise MusicBuddyError("MusicBuddy returned a malformed song marker") from err
-    items = _object(result, "song marker").get("items")
+    marker = _object(result, "song marker")
+    if marker.get("type", 0) not in (0, "0"):
+        return ()
+    items = marker.get("items")
     if not isinstance(items, list):
         raise MusicBuddyError("MusicBuddy song marker is missing its item list")
     songs: list[Song] = []
     for value in items:
         item = _object(value, "song entry")
-        song_id = item.get("ID")
-        if (type(song_id) is int and song_id > 0) or (
-            isinstance(song_id, str)
-            and song_id.isascii()
-            and song_id.isdecimal()
-            and len(song_id) <= 19
-            and int(song_id) > 0
-        ):
-            title = item.get("mainText")
-            songs.append(Song(int(song_id), title if isinstance(title, str) else ""))
+        for song_id in (item.get("itemId"), item.get("ID")):
+            if (type(song_id) is int and song_id > 0) or (
+                isinstance(song_id, str)
+                and song_id.isascii()
+                and song_id.isdecimal()
+                and len(song_id) <= 19
+                and int(song_id) > 0
+            ):
+                title = item.get("mainText")
+                songs.append(Song(int(song_id), title if isinstance(title, str) else ""))
+                break
     return tuple(songs)
 
 
@@ -123,10 +129,13 @@ class MusicBuddy:
                 response = await self._call(ASSISTANT_MODULE, "AiAssist", params)
                 _check_code(response, "retCode", "request")
                 message = _object(response.get("respMsg"), "reply")
-                message_id = message.get("msgId")
-                if not isinstance(message_id, str) or not message_id:
-                    raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
-                songs, reply = await self._poll(message_id)
+                if message.get("isLastChunk") == 1:
+                    songs, reply = _parse_reply(_chunk_text(message))
+                else:
+                    message_id = message.get("msgId")
+                    if not isinstance(message_id, str) or not message_id:
+                        raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
+                    songs, reply = await self._poll(message_id, message)
         except TimeoutError as err:
             raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
 
@@ -135,10 +144,14 @@ class MusicBuddy:
             raise MusicBuddyError("MusicBuddy did not return a usable session ID")
         return Program(returned_session, songs[:limit], reply)
 
-    async def _poll(self, message_id: str) -> tuple[tuple[Song, ...], str]:
-        cursor = 0
-        seen_index = -1
-        fragments: list[str] = []
+    async def _poll(self, message_id: str, initial: dict[str, Any]) -> tuple[tuple[Song, ...], str]:
+        text = _chunk_text(initial)
+        initial_index = initial.get("chunkIdx")
+        seen_index = (
+            initial_index if text and type(initial_index) is int and initial_index >= 0 else -1
+        )
+        cursor = max(0, seen_index)
+        fragments = [text] if text else []
         while True:
             response = await self._call(
                 ASSISTANT_MODULE,
@@ -176,6 +189,18 @@ class MusicBuddy:
                     return _parse_reply("".join(fragments))
             await asyncio.sleep(POLL_INTERVAL)
 
+    async def weather(self, city: str) -> dict[str, str]:
+        """Read the same weather fields used by the original MusicBuddy panel."""
+        try:
+            async with asyncio.timeout(10):
+                response = await self._call(WEATHER_MODULE, "GetWeather", {"CityName": city})
+        except TimeoutError as err:
+            raise MusicBuddyError("天气服务响应超时。") from err
+        _check_code(response, "code", "weather")
+        payload = _object(response.get("rsp", response), "weather data")
+        fields = ("AreaName", "Phenomena", "Temperature", "PhenomenaIcon")
+        return {key: payload[key] for key in fields if isinstance(payload.get(key), str)}
+
     async def narration(self, session_id: str, song_id: int, timbre_id: str) -> Narration:
         """Resolve existing QQ narration for one MusicBuddy recommendation."""
         try:
@@ -203,6 +228,13 @@ class MusicBuddy:
         ):
             raise MusicBuddyError("MusicBuddy returned invalid narration data")
         return Narration(text, tuple(voices) if ttl > 0 else (), monotonic() + ttl)
+
+
+def _chunk_text(chunk: dict[str, Any]) -> str:
+    text = chunk.get("text", "")
+    if not isinstance(text, str):
+        raise MusicBuddyError("MusicBuddy returned invalid chunk text")
+    return text
 
 
 def _parse_reply(text: str) -> tuple[tuple[Song, ...], str]:

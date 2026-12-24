@@ -30,6 +30,7 @@ from qqmusic_api.core.exceptions import CgiApiException, GlobalApiError, HTTPErr
 from qqmusic_api.core.request import CgiRequest
 
 from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program, Song
+from .weather import city_weather, location_weather
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,34 +40,33 @@ if TYPE_CHECKING:
 CONF_NARRATION_HOSTS = "narration_hosts"
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
 DEFAULT_VOICES = {"timbre_luming": "鹿鸣", "timbre_jinyi": "晋一"}
-PAGE_ASSETS = {
-    "": ("connected.html", "text/html"),
-    "original": ("connected.html", "text/html"),
-    "bridge-host.js": ("bridge-host.js", "application/javascript"),
-}
 WEB_DIR = Path(__file__).with_name("web")
 ORIGINAL_PAGE_ROUTE = "/qqmusic-musicbuddy/*"
 PUBLIC_ASSETS = {
+    "/qqmusic-musicbuddy/view": ("connected.html", "text/html"),
+    "/qqmusic-musicbuddy/bridge-host.js": ("bridge-host.js", "application/javascript"),
     "/qqmusic-musicbuddy/frame": ("frame.html", "text/html"),
     "/qqmusic-musicbuddy/bridge-frame.js": ("bridge-frame.js", "application/javascript"),
 }
 ORIGINAL_PAGE_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'none'; frame-src https://i2.y.qq.com; style-src 'unsafe-inline'; "
+        "default-src 'none'; script-src 'self'; connect-src 'self'; frame-src 'self'; "
+        "style-src 'unsafe-inline'; "
         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     ),
-    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(), microphone=()",
+    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(self), microphone=()",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
 FRAME_HEADERS = {
     **ORIGINAL_PAGE_HEADERS,
+    "Permissions-Policy": "autoplay=(), camera=(), geolocation=(), microphone=()",
     "Content-Security-Policy": (
         "sandbox allow-scripts allow-forms; default-src 'none'; "
         "script-src 'self' https://y.qq.com/n3/wk_v20/entry/ https://y.qq.com/lib/commercial/h5/; "
         "style-src 'unsafe-inline' https://y.qq.com "
         "https://music-file6.y.qq.com/cosmetic/css/pc-css/skin_deep_default.css; "
-        "img-src https://y.qq.com https://y.gtimg.cn/music/photo_new/ data:; "
+        "img-src 'self' https://y.qq.com https://y.gtimg.cn data:; "
         "font-src https://y.qq.com; base-uri https://y.qq.com; form-action 'none'; "
         "upgrade-insecure-requests"
     ),
@@ -217,16 +217,18 @@ class MusicBuddyProvider(PluginProvider):
         items = self.mass.player_queues.items(queue.queue_id, offset=offset)
         tracks = []
         for index, item in enumerate(items, start=offset + 1):
-            cover = item.image.path if item.image else ""
-            if not cover.startswith("https://y.gtimg.cn/music/photo_new/"):
-                cover = ""
+            image_id = (
+                self.mass.metadata.get_image_proxy_id(item.image.provider, item.image.path)
+                if item.image
+                else None
+            )
             tracks.append(
                 {
                     "id": index,
                     "title": getattr(item.media_item, "name", None) or item.name,
                     "artist": getattr(item.media_item, "artist_str", ""),
                     "duration": item.duration or 0,
-                    "cover": cover,
+                    "cover": f"/imageproxy/{image_id}?size=256&fmt=webp" if image_id else "",
                 }
             )
         return {
@@ -250,16 +252,16 @@ class MusicBuddyProvider(PluginProvider):
 
     async def handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
         """Dispatch the authenticated MA provider page requests."""
-        if request.method == "GET" and path in PAGE_ASSETS:
-            filename, content_type = PAGE_ASSETS[path]
-            content = await asyncio.to_thread((WEB_DIR / filename).read_text, encoding="utf-8")
-            return web.Response(text=content, content_type=content_type)
-
         if (user := get_current_user()) is None:
             raise web.HTTPUnauthorized
+        if request.method == "GET" and path in {"", "original"}:
+            provider_path = request.path.rsplit("/", 1)[0] + "/"
+            # The trusted outer page can ask for device location; QQ still runs in an opaque frame.
+            # The fragment keeps the existing short-lived MA provider address out of HTTP requests.
+            raise web.HTTPFound(f"/qqmusic-musicbuddy/view#{provider_path}")
         if request.method == "GET" and path == "state":
             return web.json_response(self._page_state(user))
-        if request.method != "POST" or path not in {"chat", "queue", "reset", "voice"}:
+        if request.method != "POST" or path not in {"chat", "queue", "reset", "voice", "weather"}:
             raise web.HTTPNotFound
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType
@@ -283,6 +285,14 @@ class MusicBuddyProvider(PluginProvider):
             self._selected_voices[user.user_id] = voice
             return web.json_response({"voice": voice})
 
+        if path == "weather":
+            try:
+                account = self._account(user, data.get("account_id"))
+                weather = await self._weather(account, data)
+                return web.json_response(weather)
+            except MusicBuddyError as err:
+                return web.json_response({"error": str(err)}, status=400)
+
         conversation = self._conversations.setdefault(user.user_id, Conversation())
         async with conversation.lock:
             try:
@@ -296,6 +306,29 @@ class MusicBuddyProvider(PluginProvider):
                 return web.json_response(await self._queue(user, conversation, data))
             except (MusicBuddyError, MusicAssistantError) as err:
                 return web.json_response({"error": str(err)}, status=400)
+
+    async def _weather(self, account: QQMusicProvider, data: dict[str, Any]) -> dict[str, str]:
+        city = data.get("city")
+        if not isinstance(city, str) or len(city) > 80:
+            raise MusicBuddyError("请选择有效的城市。")
+        if city := city.strip():
+            try:
+                weather = await build_client(account).weather(city)
+                if weather.get("Phenomena") and weather.get("Temperature"):
+                    return weather
+            except MusicBuddyError:
+                pass
+            return await city_weather(self.mass.http_session, city)
+
+        latitude, longitude = data.get("latitude"), data.get("longitude")
+        if (
+            type(latitude) not in (int, float)
+            or not -90 <= latitude <= 90
+            or type(longitude) not in (int, float)
+            or not -180 <= longitude <= 180
+        ):
+            raise MusicBuddyError("请授权浏览器定位。也可以在原版天气面板选择城市。")
+        return await location_weather(self.mass.http_session, latitude, longitude)
 
     async def _chat(
         self, user: User, conversation: Conversation, data: dict[str, Any]

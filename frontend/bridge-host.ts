@@ -1,12 +1,13 @@
 import * as z from "zod/mini";
 
-import {api} from "./api";
+import {api, type Coordinates} from "./api";
 
 const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
   z.object({action: z.literal("queue"), id: z.int()}),
   z.object({action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean()}),
   z.object({action: z.literal("voice"), id: z.int(), voice: z.nullable(z.string())}),
+  z.object({action: z.literal("weather"), id: z.int(), city: z.string()}),
 ]);
 
 const frame = document.querySelector("#original");
@@ -19,6 +20,19 @@ if (!(frame instanceof HTMLIFrameElement) || !(account instanceof HTMLSelectElem
 }
 
 const originalFrame = "/qqmusic-musicbuddy/frame";
+
+function deviceLocation(): Promise<Coordinates> {
+  return new Promise((resolve, reject) => {
+    const fallback = () => { reject(new Error("无法获取设备位置，请在原版天气面板手动选择城市。")); };
+    if (!window.isSecureContext) {
+      fallback();
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(({coords}) => {
+      resolve({latitude: Number(coords.latitude.toFixed(2)), longitude: Number(coords.longitude.toFixed(2))});
+    }, fallback, {enableHighAccuracy: false, maximumAge: 300000, timeout: 10000});
+  });
+}
 
 async function dispatch(message: z.output<typeof command>, select: HTMLSelectElement) {
   switch (message.action) {
@@ -35,6 +49,8 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
     }
     case "voice":
       return api.setVoice(message.voice);
+    case "weather":
+      return api.weather(message.city, select.value, message.city ? undefined : await deviceLocation());
   }
 }
 
@@ -65,7 +81,7 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
         const {id} = result.data;
         try {
           const value = await dispatch(result.data, account);
-          if (result.data.action === "chat" || result.data.action === "voice") report("");
+          if (["chat", "voice", "weather"].includes(result.data.action)) report("");
           port1.postMessage({id, value});
         } catch (error) {
           const message = error instanceof Error ? error.message : "暂时无法完成请求。";
