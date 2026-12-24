@@ -70,10 +70,10 @@ async def test_chat_page_keeps_session_and_enqueues_selected_original_voice(rig,
     app.router.add_route("*", "/{tail:.*}", route)
     async with TestClient(TestServer(app)) as http:
         page = await http.get("/")
-        assert page.ok and "想听什么" in await page.text()
-        assert (await http.get("/app.js")).ok
+        assert page.ok and 'id="original"' in await page.text()
+        assert (await http.get("/bridge-host.js")).ok
         state = await (await http.get("/state")).json()
-        assert state["voices"][1] == {"name": "晋一", "id": "fixture_jinyi"}
+        assert state["voices"][1] == {"name": "晋一", "id": "timbre_jinyi"}
         for prompt in ("你好", "推荐一首"):
             response = await http.post("/chat", json={"account_id": "qq-test", "message": prompt})
             assert response.ok
@@ -82,11 +82,11 @@ async def test_chat_page_keeps_session_and_enqueues_selected_original_voice(rig,
         assert "original-session" not in json.dumps(reply)
         rig.queues.play_media.assert_not_called()
 
-        entry = {"turn": reply["turn"], "queue_id": "speaker", "timbre": "fixture_jinyi"}
+        entry = {"turn": reply["turn"], "queue_id": "speaker", "timbre": "timbre_jinyi"}
         queued = await http.post("/queue", json=entry)
         assert queued.ok
         assert (await queued.json())["clips"] == 1
-        buddy.narration.assert_awaited_once_with("original-session", 42, "fixture_jinyi")
+        buddy.narration.assert_awaited_once_with("original-session", 42, "timbre_jinyi")
         target, media = rig.queues.play_media.await_args.args
         assert target == "speaker"
         assert rig.queues.play_media.await_args.kwargs == {"option": QueueOption.NEXT}
@@ -116,7 +116,7 @@ async def test_unavailable_narration_keeps_track_and_reports_it(rig, monkeypatch
         {
             "turn": result["turn"],
             "queue_id": "speaker",
-            "timbre": "fixture_luming",
+            "timbre": "timbre_luming",
         },
     )
     assert report == {

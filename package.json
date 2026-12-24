@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "bun@1.3.14",
   "scripts": {
-    "build": "bun build frontend/app.ts frontend/bridge-host.ts --target browser --format esm --outdir qqmusic_musicbuddy/web --minify --banner='/* Generated from frontend TypeScript. See ZOD-LICENSE. */' && bun build frontend/bridge-frame.ts --target browser --format iife --outfile qqmusic_musicbuddy/web/bridge-frame.js --minify --banner='/* Generated from frontend/bridge-frame.ts. */'",
+    "build": "bun build frontend/bridge-host.ts --target browser --format esm --outfile qqmusic_musicbuddy/web/bridge-host.js --minify --banner='/* Generated from frontend TypeScript. See ZOD-LICENSE. */' && bun build frontend/bridge-frame.ts --target browser --format iife --outfile qqmusic_musicbuddy/web/bridge-frame.js --minify --banner='/* Generated from frontend/bridge-frame.ts. */'",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "check": "bun run lint && bun run typecheck",

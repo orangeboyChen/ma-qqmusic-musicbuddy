@@ -68,15 +68,7 @@ def preview(monkeypatch):
         raise web.HTTPFound(PAGE)
 
     async def page(request):
-        tail = request.match_info["tail"]
-        response = await rig.provider.handle_page_request(request, tail)
-        if not tail and isinstance(response, web.Response) and response.text:
-            response.text = response.text.replace(
-                "<main>",
-                '<main><p role="note">本地预览 · 模拟 QQ 音乐和 MA 播放队列</p>',
-                1,
-            )
-        return response
+        return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
     app = web.Application(middlewares=[policy])
     app.on_startup.append(start)

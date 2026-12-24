@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
-from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.config_entries import ProviderConfig
+from music_assistant_models.enums import PlaybackState
 from music_assistant_models.provider import ProviderManifest
 
 
@@ -59,8 +59,26 @@ def make_rig(monkeypatch):
     monkeypatch.delitem(sys.modules, "qqmusic_musicbuddy.provider", raising=False)
     provider_module = importlib.import_module("qqmusic_musicbuddy.provider")
     account = QQSource()
-    player = SimpleNamespace(queue_id="speaker", display_name="Living room", available=True)
-    queues = SimpleNamespace(all_queues=lambda: [player], play_media=AsyncMock())
+    items = [
+        SimpleNamespace(name="测试曲目 A", media_item=None, image=None, duration=165),
+        SimpleNamespace(name="测试曲目 B", media_item=None, image=None, duration=230),
+    ]
+    player = SimpleNamespace(
+        queue_id="speaker",
+        display_name="Living room",
+        available=True,
+        active=True,
+        items=len(items),
+        current_index=0,
+        current_item=items[0],
+        corrected_elapsed_time=20,
+        state=PlaybackState.PAUSED,
+    )
+    queues = SimpleNamespace(
+        all_queues=lambda: [player],
+        items=lambda _queue_id, offset=0: items[offset:],
+        play_media=AsyncMock(),
+    )
     mass = SimpleNamespace(
         player_queues=queues,
         get_providers_for_user=lambda user: [account],
@@ -69,12 +87,12 @@ def make_rig(monkeypatch):
         (Path(provider_module.__file__).with_name("manifest.json")).read_text()
     )
     config = ProviderConfig.parse(
-        [ConfigEntry(key="timbres", type=ConfigEntryType.STRING)],
+        [],
         {
             "type": "plugin",
             "domain": manifest.domain,
             "instance_id": "musicbuddy-test",
-            "values": {"timbres": "鹿鸣=fixture_luming,晋一=fixture_jinyi"},
+            "values": {},
         },
     )
     return SimpleNamespace(

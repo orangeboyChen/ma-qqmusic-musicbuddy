@@ -51,7 +51,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run build
-      - run: git diff --exit-code -- qqmusic_musicbuddy/web/app.js qqmusic_musicbuddy/web/bridge-host.js qqmusic_musicbuddy/web/bridge-frame.js
+      - run: git diff --exit-code -- qqmusic_musicbuddy/web/bridge-host.js qqmusic_musicbuddy/web/bridge-frame.js
       - run: uv sync --locked
       - run: bun run playwright install --with-deps chromium --only-shell
       - run: bun run test:browser

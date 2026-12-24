@@ -1,11 +1,14 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
-type Voice = {id: string; name: string};
-type VoiceState = {voices: Voice[]; selectedVoice: string | null};
+import type {PlayerSnapshot} from "./api";
+
+type FrameState = {queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {turn: string; reply: string};
-type FrameCommand = {action: "state"} | {action: "chat"; text: string; newSession: boolean} |
+type FrameCommand = {action: "state" | "queue"} | {action: "chat"; text: string; newSession: boolean} |
   {action: "voice"; voice: string | null};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
+type StateListener = (data: object) => void;
+type NativeEvents = {onAIRadioUpdate: (listener: StateListener) => void; offAIRadioUpdate: (listener: StateListener) => void};
 type ModuleFactory = (module: unknown, exports: Record<string, unknown>, require: WebpackRequire) => void;
 type Chunk = [Array<number | string>, Record<string, ModuleFactory>, string[][]?];
 type WebpackRequire = ((id: number) => {default: unknown}) & {e: (id: number) => Promise<void>; p: string};
@@ -23,7 +26,6 @@ const entry = "https://y.qq.com/n3/wk_v20/entry/";
 const react = "https://y.qq.com/lib/commercial/h5/";
 const assistant = "music.aiAssistant.AiAssistantCtrlCenter";
 const entryId = "ma-musicbuddy-bridge";
-const builtinVoices = new Set(["timbre_luming", "timbre_jinyi"]);
 const musicBuddyChunks = [0, 1, 2, 3, 4, 5, 6, 7, 24];
 
 function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
@@ -92,7 +94,7 @@ function loadScript(url: string): Promise<void> {
   });
 }
 
-function adapters(send: ReturnType<typeof client>, state: VoiceState) {
+function adapters(send: ReturnType<typeof client>, state: FrameState) {
   async function service({module, method, param = {}}: ServiceCall) {
     if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
       try {
@@ -112,9 +114,7 @@ function adapters(send: ReturnType<typeof client>, state: VoiceState) {
     }
     if (module === assistant && method === "GetHint") return {code: 0, data: {retCode: 0, hints: []}};
     if (module === "music.modio.ModioTTS" && method === "GetTimbreList") {
-      const defaults = state.voices.length === builtinVoices.size && state.voices.every(({id}) => builtinVoices.has(id));
-      const timbres = defaults ? [] : state.voices.map((voice) => ({...voice, description: "", image_url: ""}));
-      return {code: 0, data: {timbres}};
+      return {code: 0, data: {timbres: []}};
     }
     if (module === "tme_di.abtest.MusicABTest" && method === "get_strategy" && param.businessId === 10) {
       return {code: 0, data: {m_strategy: {AIDJvoice: {params: {voice_id: state.selectedVoice ?? ""}}}}};
@@ -128,10 +128,49 @@ function adapters(send: ReturnType<typeof client>, state: VoiceState) {
     }
   }
 
+  function playerState() {
+    const {tracks, current_id, elapsed, playing} = state.queue;
+    const songList = tracks.map((track) => ({
+      id: track.id, name: track.title, singer: track.artist, imgUrl: track.cover, type: 0,
+    }));
+    const index = tracks.findIndex((track) => track.id === current_id);
+    return {
+      cmd: 3, songList, status: playing ? 1 : 0, currentSongInfo: songList[index],
+      playProgress: {currentTime: elapsed * 1000, totalDuration: (tracks[index]?.duration ?? 0) * 1000},
+    };
+  }
+
+  const listeners = new Set<StateListener>();
+  let timer: number | undefined;
+  let refreshing = false;
+  function subscribe(listener: StateListener) {
+    listeners.add(listener);
+    queueMicrotask(() => { if (listeners.has(listener)) listener(playerState()); });
+    timer ??= window.setInterval(() => {
+      if (refreshing || document.hidden) return;
+      refreshing = true;
+      void send<PlayerSnapshot>({action: "queue"}).then((queue) => {
+        state.queue = queue;
+        const update = playerState();
+        for (const callback of listeners) callback(update);
+      }).catch(() => {}).finally(() => { refreshing = false; });
+    }, 5000);
+  }
+
+  function unsubscribe(listener: StateListener) {
+    listeners.delete(listener);
+    if (!listeners.size) {
+      window.clearInterval(timer);
+      timer = undefined;
+    }
+  }
+
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
     if (params.cmd === 3) {
-      queueMicrotask(() => callback?.({setting: {guest_voice_enabled: state.selectedVoice ? 1 : 0}}));
+      queueMicrotask(() => callback?.({
+        ...playerState(), setting: {guest_voice_enabled: state.selectedVoice ? 1 : 0},
+      }));
     }
     if (params.cmd === 2 && typeof params.timbre === "string") {
       void send<{voice: string | null}>({action: "voice", voice: params.timbre || null}).then(({voice}) => {
@@ -140,12 +179,12 @@ function adapters(send: ReturnType<typeof client>, state: VoiceState) {
       }).catch(() => callback?.({timbre: state.selectedVoice ?? ""}));
     }
   }
-  return {Service, native};
+  return {Service, native, subscribe, unsubscribe};
 }
 
 async function mount(root: HTMLElement) {
   const send = client(await connect());
-  const bridge = adapters(send, await send<VoiceState>({action: "state"}));
+  const bridge = adapters(send, await send<FrameState>({action: "state"}));
 
   // QQ's browser helpers expect storage. The sandbox only gets temporary, empty stores.
   for (const name of ["localStorage", "sessionStorage"]) {
@@ -176,6 +215,15 @@ async function mount(root: HTMLElement) {
     }
     if (Object.hasOwn(modules, 572)) {
       modules[572] = (_module, exports) => { exports.a = bridge.native; };
+    }
+    const nativeFacade = modules[491];
+    if (nativeFacade) {
+      modules[491] = (module, exports, require) => {
+        nativeFacade(module, exports, require);
+        const player = exports.a as NativeEvents;
+        player.onAIRadioUpdate = bridge.subscribe;
+        player.offAIRadioUpdate = bridge.unsubscribe;
+      };
     }
     // Register QQ's modules without launching the unrelated WebView routes.
     return push.call(registry, [ids, modules, ids.includes(entryId) ? startup : undefined]);

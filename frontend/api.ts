@@ -1,12 +1,19 @@
 import * as z from "zod/mini";
 
 const option = z.object({id: z.string(), name: z.string()});
+const queueTrack = z.object({
+  id: z.int(), title: z.string(), artist: z.string(), duration: z.number(), cover: z.string(),
+});
+const queue = z.object({
+  tracks: z.array(queueTrack), current_id: z.nullable(z.int()), elapsed: z.number(), playing: z.boolean(),
+});
+export type PlayerSnapshot = z.output<typeof queue>;
 
 const pageState = z.object({
   accounts: z.array(option),
   voices: z.array(option),
-  players: z.array(option),
   selected_voice: z.nullable(z.string()),
+  queue,
 });
 
 const song = z.object({id: z.int(), title: z.string()});
@@ -16,18 +23,7 @@ const reply = z.object({
   songs: z.array(song),
 });
 
-const queued = z.object({
-  tracks: z.int(),
-  clips: z.int(),
-  skipped_songs: z.array(z.int()),
-  songs_without_narration: z.array(z.int()),
-});
-
 const serverError = z.object({error: z.string()});
-const emptyResult = z.object({});
-
-export type Song = z.output<typeof song>;
-export type Option = z.output<typeof option>;
 
 async function request<T>(
   path: string,
@@ -67,11 +63,5 @@ export const api = {
   },
   setVoice(voice: string | null) {
     return request("voice", z.object({voice: z.nullable(z.string())}), {voice});
-  },
-  reset() {
-    return request("reset", emptyResult, {});
-  },
-  enqueue(turn: string, queueId: string, timbre: string | null) {
-    return request("queue", queued, {turn, queue_id: queueId, timbre});
   },
 };

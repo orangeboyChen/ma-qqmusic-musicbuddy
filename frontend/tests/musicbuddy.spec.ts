@@ -4,8 +4,8 @@ test.beforeEach(async ({request}) => {
   expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
 });
 
-test("bridges a fixture QQ component to the authenticated chat and voice routes", async ({page}) => {
-  await page.route("https://y.qq.com/**", async (route) => {
+test("shows the original dark view directly and bridges its chat and voice controls", async ({page}) => {
+  await page.route(/^https:\/\/(?:y\.qq\.com|music-file6\.y\.qq\.com)\//, async (route) => {
     const file = new URL(route.request().url()).pathname.split("/").at(-1);
     if (file?.endsWith(".css")) {
       await route.fulfill({contentType: "text/css", body: ""});
@@ -18,10 +18,15 @@ test("bridges a fixture QQ component to the authenticated chat and voice routes"
       body,
     });
   });
+  await page.emulateMedia({colorScheme: "light"});
   await page.goto("/");
-  await page.getByRole("link", {name: "打开 QQ 音乐原版"}).click();
-  await expect(page).toHaveURL(/\/provider_page\/local-preview\/original$/);
+  await expect(page).toHaveURL(/\/provider_page\/local-preview\/$/);
+  await expect(page.getByRole("link", {name: "返回联调页"})).toHaveCount(0);
   const frame = page.frameLocator("iframe[title='QQ 音乐搭子原版']");
+  await expect(frame.locator("html")).toHaveCSS("background-color", "rgb(39, 33, 57)");
+  await expect(frame.locator("body")).toHaveCSS("color", "rgb(255, 255, 255)");
+  await expect(page.getByRole("status")).toBeHidden();
+  await expect(frame.getByRole("list", {name: "待播列表"}).getByText("测试曲目 B")).toBeVisible();
   const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat"));
   await frame.getByRole("button", {name: "提交原版消息"}).click();
   const submitted: unknown = (await chatRequest).postDataJSON();
@@ -29,8 +34,12 @@ test("bridges a fixture QQ component to the authenticated chat and voice routes"
   await expect(frame.getByText("你好。说说今天想听的歌。")).toBeVisible();
   const voiceResponse = page.waitForResponse((entry) => entry.request().method() === "POST" && entry.url().endsWith("/voice"));
   await frame.getByRole("button", {name: "选择晋一"}).click();
-  expect(await (await voiceResponse).json()).toEqual({voice: "fixture_jinyi"});
-  await expect(frame.getByText("fixture_jinyi")).toBeVisible();
+  expect(await (await voiceResponse).json()).toEqual({voice: "timbre_jinyi"});
+  await expect(frame.getByText("timbre_jinyi")).toBeVisible();
+  await page.reload();
+  await expect(frame.getByRole("button", {name: "提交原版消息"})).toBeVisible();
+  const savedVoice = await page.request.get("/provider_page/local-preview/state");
+  expect(await savedVoice.json()).toMatchObject({selected_voice: "timbre_jinyi"});
 });
 
 const fixtureRuntime = `
@@ -50,67 +59,24 @@ const fixtureRuntime = `
     if (id !== 24) return;
     window.webpackJsonp.push([[24], {496: () => {}, 572: () => {}, 623: (_, exports) => {
       exports.default = (root) => {
-        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><p></p><output></output>';
+        root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><ul aria-label="待播列表"></ul><p></p><output></output>';
         const [chat, voice] = root.querySelectorAll('button');
+        const native = require(572).a;
+        native({cmd: 'AIRadioUpdate', params: {cmd: 3}, callback: ({songList}) => {
+          for (const song of songList) {
+            const row = document.createElement('li');
+            row.textContent = song.name;
+            root.querySelector('ul').append(row);
+          }
+        }});
         chat.onclick = async () => {
           const service = new (require(496).a)();
           const [reply] = await service.request({module: 'music.aiAssistant.AiAssistantCtrlCenter',
             method: 'AiAssist', param: {userMsgText: '桥接聊天'}});
           root.querySelector('p').textContent = reply.data.respMsg.text;
         };
-        voice.onclick = () => require(572).a({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'fixture_jinyi'},
+        voice.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'timbre_jinyi'},
           callback: (result) => { root.querySelector('output').textContent = result.timbre; }});
       };
     }}]);
   };`;
-
-test("chat stays in the same session and queues recommendations with the chosen voice", async ({page}) => {
-  await page.goto("/");
-  await expect(page.getByRole("note")).toContainText("模拟");
-  const message = page.getByRole("textbox", {name: "想听什么？"});
-  const send = page.getByRole("button", {name: "发送"});
-  await expect(send).toBeEnabled();
-
-  await message.fill("你好");
-  await send.click();
-  await expect(page.getByText("你好。说说今天想听的歌。")).toBeVisible();
-  await expect(page.getByRole("heading", {name: "最新推荐"})).toBeHidden();
-
-  await message.fill("安静的钢琴");
-  await send.click();
-  await expect(page.getByText("测试曲目 A")).toBeVisible();
-  await expect(page.getByText("测试曲目 B")).toBeVisible();
-  await page.getByLabel("语音音色").selectOption({label: "晋一"});
-  await expect(page.getByLabel("语音音色")).toHaveValue("fixture_jinyi");
-  const request = page.waitForRequest((entry) => entry.url().endsWith("/queue"));
-  const enqueue = page.getByRole("button", {name: "加入下一首"});
-  await enqueue.click();
-  const body: unknown = (await request).postDataJSON();
-  expect(body).toMatchObject({queue_id: "speaker", timbre: "fixture_jinyi"});
-  await expect(page.getByRole("status")).toHaveText("已加入 2 首歌和 2 段原版播报。");
-  await expect(enqueue).toBeDisabled();
-
-  await page.getByRole("button", {name: "新对话"}).click();
-  await expect(page.getByText("测试曲目 A")).toBeHidden();
-  await expect(page.getByText("你好。说说今天想听的歌。")).toBeHidden();
-});
-
-test("preserves the user's input when MusicBuddy rejects a message", async ({page}) => {
-  await page.route("**/chat", async (route) => {
-    if (route.request().method() === "OPTIONS") {
-      await route.continue();
-      return;
-    }
-    await route.fulfill({
-      status: 400,
-      headers: {"Access-Control-Allow-Origin": "*"},
-      json: {error: "模拟服务拒绝"},
-    });
-  });
-  await page.goto("/");
-  const message = page.getByRole("textbox", {name: "想听什么？"});
-  await message.fill("重试这条消息");
-  await page.getByRole("button", {name: "发送"}).click();
-  await expect(page.getByRole("status")).toHaveText("模拟服务拒绝");
-  await expect(message).toHaveValue("重试这条消息");
-});

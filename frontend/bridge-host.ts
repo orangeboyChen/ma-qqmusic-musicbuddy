@@ -4,6 +4,7 @@ import {api} from "./api";
 
 const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
+  z.object({action: z.literal("queue"), id: z.int()}),
   z.object({action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean()}),
   z.object({action: z.literal("voice"), id: z.int(), voice: z.nullable(z.string())}),
 ]);
@@ -17,15 +18,16 @@ if (!(frame instanceof HTMLIFrameElement) || !(account instanceof HTMLSelectElem
   throw new Error("Missing MusicBuddy bridge controls");
 }
 
-const connected = "聊天和音色已连接 · 播放控制尚未接入";
 const originalFrame = "/qqmusic-musicbuddy/frame";
 
 async function dispatch(message: z.output<typeof command>, select: HTMLSelectElement) {
   switch (message.action) {
     case "state": {
-      const {voices, selected_voice} = await api.load();
-      return {voices, selectedVoice: selected_voice};
+      const {queue, selected_voice} = await api.load();
+      return {queue, selectedVoice: selected_voice};
     }
+    case "queue":
+      return (await api.load()).queue;
     case "chat": {
       const text = message.text.trim();
       if (!text || text.length > 1000 || !select.value) throw new Error("请选择已连接的 QQ 音乐账号并输入消息。");
@@ -37,10 +39,14 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
 }
 
 async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field: HTMLElement, status: HTMLElement) {
+  function report(message: string) {
+    status.textContent = message;
+    status.hidden = !message;
+  }
   try {
     const {accounts} = await api.load();
     if (!accounts.length) {
-      status.textContent = "请先在 Music Assistant 连接 QQ 音乐源。";
+      report("请先在 Music Assistant 连接 QQ 音乐源。");
       frame.hidden = true;
       return;
     }
@@ -59,16 +65,15 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
         const {id} = result.data;
         try {
           const value = await dispatch(result.data, account);
-          if (result.data.action !== "state") status.textContent = connected;
+          if (result.data.action === "chat" || result.data.action === "voice") report("");
           port1.postMessage({id, value});
         } catch (error) {
           const message = error instanceof Error ? error.message : "暂时无法完成请求。";
-          status.textContent = message;
+          report(message);
           port1.postMessage({id, error: message});
         }
       };
       child.postMessage("musicbuddy:connect", "*", [port2]);
-      status.textContent = connected;
     });
     account.addEventListener("change", () => {
       port?.close();
@@ -76,7 +81,7 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
     });
     frame.src = originalFrame;
   } catch (error) {
-    status.textContent = error instanceof Error ? error.message : "无法连接 Music Assistant。";
+    report(error instanceof Error ? error.message : "无法连接 Music Assistant。");
   }
 }
 

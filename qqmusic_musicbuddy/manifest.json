@@ -3,7 +3,7 @@
   "domain": "qqmusic_musicbuddy",
   "stage": "alpha",
   "name": "QQ Music MusicBuddy",
-  "description": "Queue songs and original narration from QQ Music MusicBuddy.",
+  "description": "Open the original QQ MusicBuddy interface in Music Assistant.",
   "codeowners": ["@orangeboyChen"],
   "requirements": ["qqmusic-api-python==0.9.1"],
   "documentation": "https://github.com/orangeboyChen/ma-qqmusic-musicbuddy",

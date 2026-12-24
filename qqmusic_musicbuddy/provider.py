@@ -19,6 +19,7 @@ from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
     MediaType,
+    PlaybackState,
     QueueOption,
     StreamType,
 )
@@ -35,21 +36,17 @@ if TYPE_CHECKING:
 
     from music_assistant_models.auth import User
 
-CONF_TIMBRES = "timbres"
 CONF_NARRATION_HOSTS = "narration_hosts"
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
 DEFAULT_VOICES = {"timbre_luming": "鹿鸣", "timbre_jinyi": "晋一"}
 PAGE_ASSETS = {
-    "": ("index.html", "text/html"),
-    "app.js": ("app.js", "application/javascript"),
+    "": ("connected.html", "text/html"),
     "original": ("connected.html", "text/html"),
     "bridge-host.js": ("bridge-host.js", "application/javascript"),
-    "style.css": ("style.css", "text/css"),
 }
 WEB_DIR = Path(__file__).with_name("web")
 ORIGINAL_PAGE_ROUTE = "/qqmusic-musicbuddy/*"
 PUBLIC_ASSETS = {
-    "/qqmusic-musicbuddy/original": ("original.html", "text/html"),
     "/qqmusic-musicbuddy/frame": ("frame.html", "text/html"),
     "/qqmusic-musicbuddy/bridge-frame.js": ("bridge-frame.js", "application/javascript"),
 }
@@ -67,7 +64,9 @@ FRAME_HEADERS = {
     "Content-Security-Policy": (
         "sandbox allow-scripts allow-forms; default-src 'none'; "
         "script-src 'self' https://y.qq.com/n3/wk_v20/entry/ https://y.qq.com/lib/commercial/h5/; "
-        "style-src 'unsafe-inline' https://y.qq.com; img-src https://y.qq.com data:; "
+        "style-src 'unsafe-inline' https://y.qq.com "
+        "https://music-file6.y.qq.com/cosmetic/css/pc-css/skin_deep_default.css; "
+        "img-src https://y.qq.com https://y.gtimg.cn/music/photo_new/ data:; "
         "font-src https://y.qq.com; base-uri https://y.qq.com; form-action 'none'; "
         "upgrade-insecure-requests"
     ),
@@ -76,6 +75,8 @@ FRAME_HEADERS = {
 
 async def serve_original_page(request: web.Request) -> web.Response:
     """Serve static public shell assets; account operations live under the MA provider page."""
+    if request.path == "/qqmusic-musicbuddy/original":
+        raise web.HTTPFound("/")
     asset = PUBLIC_ASSETS.get(request.path)
     if asset is None:
         raise web.HTTPNotFound
@@ -141,16 +142,6 @@ def build_client(provider: QQMusicProvider) -> MusicBuddy:
     return MusicBuddy(call)
 
 
-def _timbres(config: str) -> dict[str, str]:
-    """Parse the configured display label and original QQ timbre ID on each line."""
-    result = {}
-    for line in config.replace(",", "\n").splitlines():
-        label, separator, timbre = line.partition("=")
-        if separator and label.strip() and timbre.strip():
-            result[timbre.strip()] = label.strip()
-    return result
-
-
 def _allowed_voice_url(url: str, hosts: tuple[str, ...]) -> bool:
     try:
         parsed = urlsplit(url)
@@ -189,16 +180,8 @@ class MusicBuddyProvider(PluginProvider):
             self._unregister_original_page = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Configure QQ-native timbre IDs and narration CDN hosts."""
+        """Configure narration CDN hosts."""
         return (
-            ConfigEntry(
-                key=CONF_TIMBRES,
-                type=ConfigEntryType.STRING,
-                label="MusicBuddy voices",
-                description="Original QQ voice IDs as name=ID pairs separated by commas.",
-                default_value="",
-                required=False,
-            ),
             ConfigEntry(
                 key=CONF_NARRATION_HOSTS,
                 type=ConfigEntryType.STRING,
@@ -217,15 +200,44 @@ class MusicBuddyProvider(PluginProvider):
             if isinstance(provider, QQMusicProvider) and provider.available
         ]
 
-    def _voices(self) -> dict[str, str]:
-        return _timbres(str(self.config.get_value(CONF_TIMBRES) or "")) or DEFAULT_VOICES
-
     def _hosts(self) -> tuple[str, ...]:
         hosts = str(self.config.get_value(CONF_NARRATION_HOSTS) or DEFAULT_NARRATION_HOSTS)
         return tuple(host.strip().lower() for host in hosts.split(",") if host.strip())
 
+    def _player_snapshot(self) -> dict[str, Any]:
+        """Read the active MA queue without resolving any media streams."""
+        queues = [queue for queue in self.mass.player_queues.all_queues() if queue.available]
+        queue = next((entry for entry in queues if entry.active), None)
+        if queue is None:
+            queue = next((entry for entry in queues if entry.items), None)
+        if queue is None:
+            return {"tracks": [], "current_id": None, "elapsed": 0, "playing": False}
+
+        offset = queue.current_index or 0
+        items = self.mass.player_queues.items(queue.queue_id, offset=offset)
+        tracks = []
+        for index, item in enumerate(items, start=offset + 1):
+            cover = item.image.path if item.image else ""
+            if not cover.startswith("https://y.gtimg.cn/music/photo_new/"):
+                cover = ""
+            tracks.append(
+                {
+                    "id": index,
+                    "title": getattr(item.media_item, "name", None) or item.name,
+                    "artist": getattr(item.media_item, "artist_str", ""),
+                    "duration": item.duration or 0,
+                    "cover": cover,
+                }
+            )
+        return {
+            "tracks": tracks,
+            "current_id": offset + 1 if queue.current_item and tracks else None,
+            "elapsed": max(0, queue.corrected_elapsed_time),
+            "playing": queue.state == PlaybackState.PLAYING,
+        }
+
     def _page_state(self, user: User) -> dict[str, Any]:
-        voices = self._voices()
+        voices = DEFAULT_VOICES
         return {
             "accounts": [
                 {"id": account.instance_id, "name": account.name}
@@ -233,11 +245,7 @@ class MusicBuddyProvider(PluginProvider):
             ],
             "voices": [{"id": timbre, "name": label} for timbre, label in voices.items()],
             "selected_voice": self._selected_voices.get(user.user_id, next(iter(voices), None)),
-            "players": [
-                {"id": queue.queue_id, "name": queue.display_name}
-                for queue in self.mass.player_queues.all_queues()
-                if queue.available
-            ],
+            "queue": self._player_snapshot(),
         }
 
     async def handle_page_request(self, request: web.Request, path: str) -> web.StreamResponse:
@@ -267,7 +275,7 @@ class MusicBuddyProvider(PluginProvider):
         if path == "voice":
             voice = data.get("voice")
             if "voice" not in data or (
-                voice is not None and (not isinstance(voice, str) or voice not in self._voices())
+                voice is not None and (not isinstance(voice, str) or voice not in DEFAULT_VOICES)
             ):
                 return web.json_response(
                     {"error": "Select an available MusicBuddy voice."}, status=400
@@ -337,8 +345,8 @@ class MusicBuddyProvider(PluginProvider):
         ):
             raise MusicBuddyError("Choose an available Music Assistant player.")
         timbre = data.get("timbre")
-        if timbre is not None and (not isinstance(timbre, str) or timbre not in self._voices()):
-            raise MusicBuddyError("Select one of the configured MusicBuddy voices.")
+        if timbre is not None and (not isinstance(timbre, str) or timbre not in DEFAULT_VOICES):
+            raise MusicBuddyError("Select an available MusicBuddy voice.")
 
         now = monotonic()
         self._clips = {
