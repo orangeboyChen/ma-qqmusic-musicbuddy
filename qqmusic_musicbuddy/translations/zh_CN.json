@@ -1,0 +1,29 @@
+{
+  "manifest": {
+    "description": "连接 QQ 音乐，在 MA 使用聊天、推荐、陪伴日记、天气和歌曲解说。"
+  },
+  "page": {
+    "label": "QQ音乐 · 音乐搭子"
+  },
+  "config_entries": {
+    "musicbuddy_enabled": {
+      "label": "音乐搭子",
+      "description": "为当前播放器开启音乐搭子。关闭后保留原有队列。"
+    },
+    "voice_enabled": {
+      "label": "语音播报",
+      "description": "在支持混音的 Sendspin 播放器上播报歌曲解说。"
+    },
+    "timbre": {
+      "label": "音色"
+    },
+    "web_console": {
+      "label": "网页控制台",
+      "description": "允许打开音乐搭子网页。关闭后仍可在后台播报。"
+    },
+    "narration_hosts": {
+      "label": "解说音频域名",
+      "description": "多个域名使用英文逗号分隔。"
+    }
+  }
+}
