@@ -12,7 +12,7 @@
     },
     "voice_enabled": {
       "label": "语音播报",
-      "description": "在支持混音的 Sendspin 播放器上播报歌曲解说。"
+      "description": "将 QQ 原版解说混入音乐流。开启后也会尝试为其他音源匹配 QQ 歌曲，保留原音源播放。"
     },
     "timbre": {
       "label": "音色"
@@ -24,6 +24,14 @@
     "narration_hosts": {
       "label": "解说音频域名",
       "description": "多个域名使用英文逗号分隔。"
+    },
+    "weather_city": {
+      "label": "天气城市",
+      "description": "例如深圳或上海。填写后直接查询该城市天气，无需浏览器定位授权；留空则使用定位或在网页选择城市。"
+    },
+    "chat_message": {
+      "label": "发给音乐搭子",
+      "description": "输入消息后点保存发送到当前播放器的 QQ 对话。请先开启音乐搭子。成功后清空；失败时保留表单中的文字，可再次保存重试。留空不发送，无需前端补丁或重建镜像。"
     }
   }
 }

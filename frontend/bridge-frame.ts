@@ -1,10 +1,13 @@
 // Adapter for QQ's pinned public MusicBuddy webpack release.
+import {bindChatAvailability} from "./chat";
+import {playerPicker} from "./players";
 import {bindPhoneView} from "./mobile";
-import type {PlayerSnapshot, Weather} from "./api";
+import type {PlayerChoice, PlayerSnapshot, Weather} from "./api";
 
-type FrameState = {accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type FrameState = {scene: string; weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
-type FrameCommand = {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
+type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
+  {action: "scene"; scene: string} |
   {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
   {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string} |
@@ -23,6 +26,7 @@ type QQWindow = Window & {
   SPD: {init: () => void; timing: Record<string, number>};
   __renderMode__: number;
   __ssrFirstPageData__: string;
+  __musicbuddyScene: string;
 };
 
 const qq = window as unknown as QQWindow;
@@ -36,8 +40,11 @@ const companionModule = "music.modio.ModioCompanion";
 const entryId = "ma-musicbuddy-bridge";
 const maQueueSongType = -1;
 
-function isolatedStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
+function isolatedStorage(weatherCity: string): Pick<Storage, "getItem" | "setItem" | "removeItem" | "clear" | "length" | "key"> {
   const items = new Map<string, string>();
+  if (weatherCity || document.querySelector('meta[name="mb-location-approved"]')) {
+    items.set("ai_radio_weather_authorized", "1");
+  }
   return {
     getItem: (key) => items.get(key) ?? null,
     setItem: (key, value) => { items.set(key, value); },
@@ -56,7 +63,8 @@ function connect(): Promise<MessagePort> {
     }, 5000);
     function receive(event: MessageEvent<unknown>) {
       const port = event.ports[0];
-      if (event.source !== window.parent || event.origin !== "null" ||
+      const maOrigin = document.querySelector<HTMLMetaElement>('meta[name="ma-origin"]')?.content;
+      if (event.source !== window.parent || (event.origin !== "null" && event.origin !== maOrigin) ||
           event.data !== "musicbuddy:connect" || !port) return;
       window.clearTimeout(timer);
       window.removeEventListener("message", receive);
@@ -85,7 +93,7 @@ function client(port: MessagePort) {
     const timer = window.setTimeout(() => {
       pending.delete(id);
       reject(new Error("Music Assistant 等待响应超时。"));
-    }, 40000);
+    }, command.action === "chat" ? 90000 : 40000);
     pending.set(id, {resolve: (value) => { resolve(value as T); }, reject, timer});
     port.postMessage({...command, id});
   });
@@ -107,7 +115,9 @@ function chatContext(hint: unknown, fallback: string) {
 }
 
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
-  let scene = "";
+  let scene = state.scene === "default" ? "" : state.scene;
+  let sceneWrite = Promise.resolve();
+  let viewSession = "ma-musicbuddy";
   const knownTitles = new Set<string>();
   function normalize(title: string) {
     return title.replace(/^《|》$/gu, "").replace(/\s+|[（(][^（）()]*[）)]/gu, "").toLowerCase();
@@ -159,10 +169,12 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           throw new Error("No background message");
         }
         if (!state.enabled) return {code: -1, msg: "请先打开右上角的音乐搭子。"};
+        await sceneWrite;
         const result = await send<Reply>({
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
           ...context,
         });
+        if (!param.sessionID) viewSession = "ma-musicbuddy-" + result.turn;
         if (result.queue) {
           adopt(result.queue);
           const update = playerState();
@@ -177,7 +189,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         return {
           code: 0,
           data: {
-            retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
+            retCode: 0, sessionID: viewSession, userMsgID: param.userMsgClientKey,
             respMsg: {
               text: finalChunk ? reply.slice(0, split) : reply, msgId: result.turn, chunkIdx: 0,
               isLastChunk: finalChunk ? 0 : 1, msgTimestampMs: result.thinking_ms || Date.now(),
@@ -206,17 +218,18 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       return {code: 0, data: {timbres}};
     }
     if (module === companionModule) {
-      const operation = method === "GetCompanionConfig" ? "config" : method === "GetCompanionSongHistory" ? "songs" :
+      if (method === "GetCompanionConfig") {
+        return {code: 0, data: {skins: [], scenes: [], skinLevels: []}};
+      }
+      const operation = method === "GetCompanionSongHistory" ? "songs" :
         method === "GetCompanionStory" ? "story" : undefined;
       if (operation) {
         try {
           const data = await send<Record<string, unknown>>({
             action: "companion", operation, cursor: typeof param.cursor === "string" ? param.cursor : "",
           });
-          if (operation === "config") delete document.body.dataset.rolesUnavailable;
           return {code: 0, data};
         } catch (error) {
-          if (operation === "config") document.body.dataset.rolesUnavailable = "true";
           return {code: -1, msg: error instanceof Error ? error.message : "陪伴内容暂不可用。"};
         }
       }
@@ -237,6 +250,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const {tracks, current_id, playing} = state.queue;
     const index = tracks.findIndex((track) => track.id === current_id);
     document.body.style.setProperty("--mb-artist", JSON.stringify(tracks[index]?.artist ?? ""));
+    document.body.style.setProperty("--mb-title", JSON.stringify(tracks[index]?.title ?? ""));
     const cover = tracks[index]?.cover;
     const currentCover = coverUrl(cover ?? "");
     document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
@@ -250,6 +264,15 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     };
   }
 
+  const picker = playerPicker(state, async (queueId) => {
+    const next = await send<FrameState>({action: "player", queueId});
+    revision++;
+    Object.assign(state, next);
+    document.dispatchEvent(new Event("musicbuddy:enabled"));
+    adopt(next.queue);
+    document.getElementById("mb-switch")?.setAttribute("aria-checked", String(next.enabled));
+    for (const listener of listeners) listener(playerState());
+  });
   const listeners = new Set<StateListener>();
   let timer: number | undefined;
   let clock: number | undefined;
@@ -266,23 +289,31 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       if (refreshing || document.hidden) return;
       refreshing = true;
       const started = revision;
-      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice}) => {
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity, scene: selectedScene}) => {
         if (started !== revision) return;
+        state.weatherCity = weatherCity;
+        state.players = players;
+        state.selectedPlayer = selectedPlayer;
+        picker.refresh();
         const toggle = document.getElementById("mb-switch");
         if (toggle instanceof HTMLButtonElement && !toggle.disabled) {
           state.enabled = enabled;
           toggle.setAttribute("aria-checked", String(enabled));
+          document.dispatchEvent(new Event("musicbuddy:enabled"));
         }
         const voiceChanged = selectedVoice !== state.selectedVoice;
+        const sceneChanged = selectedScene !== state.scene;
+        state.scene = selectedScene;
+        scene = selectedScene === "default" ? "" : selectedScene;
         state.selectedVoice = selectedVoice;
         const {elapsed: previousTime, ...previous} = state.queue;
         const {elapsed, ...current} = queue;
-        const unchanged = !voiceChanged && JSON.stringify(previous) === JSON.stringify(current);
+        const unchanged = !voiceChanged && !sceneChanged && JSON.stringify(previous) === JSON.stringify(current);
         adopt(queue);
         if (unchanged && (queue.playing || elapsed === previousTime)) return;
         const update = {
           ...playerState(),
-          ...(voiceChanged ? {timbre: selectedVoice ?? "", setting: settings(selectedVoice)} : {}),
+          ...(voiceChanged || sceneChanged ? {timbre: selectedVoice ?? "", setting: settings(selectedVoice)} : {}),
         };
         for (const callback of listeners) callback(update);
       }).catch(() => {}).finally(() => { refreshing = false; });
@@ -302,6 +333,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
   function settings(voice: string | null) {
     return {
       currentSkinId: "builtin-yuanbao",
+      currentSceneId: state.scene,
       [state.accountKey + "_voice_enabled"]: voice ? 1 : 0,
       [state.accountKey + "_timbre"]: voice ?? "",
     };
@@ -316,6 +348,19 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     }).catch(() => callback?.(playerState()));
   }
 
+  // A sandbox without allow-forms blocks native submission before QQ's onSubmit runs.
+  // Both Enter and a tap activate the submit button. Forward one event to the original
+  // handler without navigating the frame or granting permission to submit other forms.
+  document.addEventListener("click", (event) => {
+    const button = event.target instanceof Element && event.target.closest("button.ai_radio_dialog_send");
+    if (!(button instanceof HTMLButtonElement) || button.type !== "submit" ||
+        button.disabled || event.defaultPrevented) return;
+    const form = button.form;
+    if (!form?.matches("form.ai_radio_dialog_input")) return;
+    event.preventDefault();
+    form.dispatchEvent(new SubmitEvent("submit", {bubbles: true, cancelable: true, submitter: button}));
+  }, true);
+
   // QQ renders a song button even when a reply mentions a title without an ID.
   document.addEventListener("click", (event) => {
     const button = event.target instanceof Element && event.target.closest(".ai_radio_dialog_song_title");
@@ -328,13 +373,40 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
 
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
-    if (params.cmd === 2 && params.scene && typeof params.scene === "object" && "scene_mode" in params.scene) {
-      const mode = params.scene.scene_mode;
-      if (typeof mode === "string") scene = mode;
+    const selectedScene = params.scene && typeof params.scene === "object" && "scene_mode" in params.scene
+      ? params.scene.scene_mode
+      : params.setting && typeof params.setting === "object" && "currentSceneId" in params.setting
+        ? params.setting.currentSceneId : undefined;
+    if (params.cmd === 2 && typeof selectedScene === "string" && typeof params.timbre !== "string") {
+      const chosen = selectedScene || "default";
+      if (!["default", "work", "relax", "sleep", "exercise", "travel"].includes(chosen)) return;
+      if (chosen === state.scene) {
+        queueMicrotask(() => callback?.({setting: settings(state.selectedVoice)}));
+        return;
+      }
+      const previous = state.scene;
+      revision++;
+      state.scene = chosen;
+      scene = chosen === "default" ? "" : chosen;
+      sceneWrite = sceneWrite.catch(() => {}).then(async () => {
+        try {
+          await send({action: "scene", scene: chosen});
+          callback?.({setting: settings(state.selectedVoice)});
+        } catch (error) {
+          if (state.scene === chosen) {
+            state.scene = previous;
+            scene = previous === "default" ? "" : previous;
+          }
+          callback?.({setting: settings(state.selectedVoice)});
+          throw error;
+        }
+      });
+      void sceneWrite.catch(() => {});
+      return;
     }
     if (params.cmd === 3) {
       queueMicrotask(() => callback?.({
-        ...playerState(), sessionId: "ma-musicbuddy", timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice),
+        ...playerState(), sessionId: viewSession, timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice),
       }));
     }
     if (params.cmd === 2 && typeof params.timbre === "string") {
@@ -360,14 +432,17 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       else callback?.(playerState());
     }
   }
-  return {Service, native, subscribe, unsubscribe};
+  return {Service, native, subscribe, unsubscribe, mountPicker: (root: HTMLElement) => { picker.mount(root); }};
 }
 
 async function mount(root: HTMLElement) {
   bindPhoneView();
   const send = client(await connect());
   const state = await send<FrameState>({action: "state"});
+  qq.__musicbuddyScene = state.scene;
   const bridge = adapters(send, state);
+  const refreshChat = bindChatAvailability(root, () => state.enabled);
+  document.addEventListener("musicbuddy:enabled", refreshChat);
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.id = "mb-switch";
@@ -379,6 +454,7 @@ async function mount(root: HTMLElement) {
     try {
       const {enabled} = await send<{enabled: boolean}>({action: "enable", enabled: !state.enabled});
       state.enabled = enabled;
+      refreshChat();
       toggle.setAttribute("aria-checked", String(enabled));
       if (enabled && document.body.dataset.empty) window.parent.postMessage("mb:reload", "*");
     } finally {
@@ -387,19 +463,21 @@ async function mount(root: HTMLElement) {
   };
   let role: boolean | undefined;
   const attach = () => {
+    refreshChat();
     const companion = !!root.querySelector(".ai_radio_page_companion");
     if (role !== companion) {
       role = companion;
       window.parent.postMessage(role ? "mb:role" : "mb:classic", "*");
     }
+    bridge.mountPicker(root);
     const bar = root.querySelector(".ai_radio_top_actions, .ai_radio_companion_top_actions");
     if (bar && toggle.parentElement !== bar) bar.append(toggle);
   };
-  new MutationObserver(attach).observe(root, {childList: true, subtree: true});
+  new MutationObserver(attach).observe(root, {childList: true, subtree: true, attributes: true, attributeFilter: ["class"]});
 
   // QQ's browser helpers expect storage. The sandbox only gets temporary, empty stores.
   for (const name of ["localStorage", "sessionStorage"]) {
-    Object.defineProperty(window, name, {value: isolatedStorage()});
+    Object.defineProperty(window, name, {value: isolatedStorage(state.weatherCity)});
   }
   Object.defineProperty(document, "cookie", {get: () => "", set() { /* This frame has no cookies. */ }});
   Object.defineProperty(navigator, "serviceWorker", {value: undefined});

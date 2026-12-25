@@ -1,11 +1,14 @@
 import {mountPhoneControls} from "./mobile";
+import {fitEmbeddedView} from "./embedded";
 import * as z from "zod/mini";
 
 import {api, type Coordinates} from "./api";
 
 const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
+  z.object({action: z.literal("player"), id: z.int(), queueId: z.string()}),
   z.object({action: z.literal("enable"), id: z.int(), enabled: z.boolean()}),
+  z.object({action: z.literal("scene"), id: z.int(), scene: z.string()}),
   z.object({action: z.literal("history"), id: z.int()}),
   z.object({action: z.literal("timbres"), id: z.int()}),
   z.object({
@@ -34,15 +37,41 @@ async function originalDocument() {
   if (!response.ok) throw new Error("请先按插件文档安装并校验 QQ 音乐原版界面资源。");
   const html = await response.text();
   const origin = new URL(response.url).origin;
+  const authorized = returnedLocation() ? '<meta name="mb-location-approved" content="1">' : "";
   return html.replace("__COVERS__", origin)
-    .replace("<head>", '<head><meta name="ma-origin" content="' + origin + '">');
+    .replace("<head>", '<head>' + authorized + '<meta name="ma-origin" content="' + origin + '">');
+}
+
+function returnedLocation(): Coordinates | undefined {
+  const raw = new URLSearchParams(window.location.hash.slice(1)).get("mb-location");
+  if (!raw) return undefined;
+  const parts = raw.split(",").map(Number);
+  const [latitude, longitude] = parts;
+  if (parts.length !== 2 || latitude === undefined || longitude === undefined ||
+      !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+      Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return undefined;
+  return {latitude, longitude};
 }
 
 function deviceLocation(): Promise<Coordinates> {
   return new Promise((resolve, reject) => {
     const fallback = () => { reject(new Error("无法获取设备位置，请在原版天气面板手动选择城市。")); };
-    if (!("geolocation" in navigator) || !window.isSecureContext || window.origin === "null") {
-      fallback();
+    const saved = returnedLocation();
+    if (saved) { resolve(saved); return; }
+    if (!("geolocation" in navigator) || !window.isSecureContext) {
+      reject(new Error("浏览器定位需要 HTTPS。也可以在原版天气面板手动选择城市。"));
+      return;
+    }
+    if (window.origin === "null") {
+      // MA deliberately sandboxes provider pages. Only the permission helper runs outside it;
+      // the original QQ frame stays isolated and never receives the provider session URL.
+      if (window.parent !== window) {
+        reject(new Error("当前嵌入页不允许定位，请在新标签页打开音乐搭子后重试。"));
+        return;
+      }
+      const target = new URL("/musicbuddy/location/", window.location.href);
+      target.hash = new URLSearchParams({return: api.pageUrl("").pathname}).toString();
+      window.location.assign(target.href);
       return;
     }
     navigator.geolocation.getCurrentPosition(({coords}) => {
@@ -53,12 +82,17 @@ function deviceLocation(): Promise<Coordinates> {
 
 async function dispatch(message: z.output<typeof command>, select: HTMLSelectElement) {
   switch (message.action) {
-    case "state": {
-      const {queue, selected_voice, enabled} = await api.load();
-      return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice};
+    case "state":
+    case "player": {
+      const {queue, selected_voice, enabled, players, selected_player, weather_city, scene} = message.action === "player"
+        ? await api.selectPlayer(message.queueId) : await api.load();
+      return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice,
+        players, selectedPlayer: selected_player, weatherCity: weather_city ?? "", scene: scene ?? "default"};
     }
     case "enable":
       return api.enable(message.enabled, select.value);
+    case "scene":
+      return api.setScene(message.scene);
     case "history":
       return api.history(select.value);
     case "timbres":
@@ -72,8 +106,12 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
       return api.hints(message.turn);
     case "voice":
       return api.setVoice(message.voice);
-    case "weather":
-      return api.weather(message.city, select.value, message.city ? undefined : await deviceLocation());
+    case "weather": {
+      if (message.city.trim()) return api.weather(message.city, select.value);
+      const {weather_city} = await api.load();
+      if (weather_city?.trim()) return api.weather("", select.value);
+      return api.weather("", select.value, await deviceLocation());
+    }
     case "transport":
       return api.transport(message.item, message.seek, select.value, message.songId, message.title);
     case "companion":
@@ -82,6 +120,7 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
 }
 
 async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field: HTMLElement, status: HTMLElement) {
+  fitEmbeddedView();
   function report(message: string) {
     status.textContent = message;
     status.hidden = !message;

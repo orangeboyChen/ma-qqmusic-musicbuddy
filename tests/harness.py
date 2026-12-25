@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib
+import logging
 import sys
 import types
 from pathlib import Path
@@ -15,6 +16,7 @@ from music_assistant_models.provider import ProviderManifest
 
 class PluginBase:
     def __init__(self, mass, manifest, config, supported_features):
+        self.logger = logging.getLogger("musicbuddy.test")
         self.mass = mass
         self.domain = manifest.domain
         self.config = config
@@ -147,7 +149,6 @@ def make_rig(monkeypatch):
         player.state = PlaybackState.PAUSED
 
     queues = SimpleNamespace(
-        player_id_for=lambda queue: queue,
         all_queues=lambda: [player],
         get=lambda key: player if key == player.queue_id else None,
         items=lambda _queue_id, limit=500, offset=0: items[offset : offset + limit],
@@ -164,8 +165,17 @@ def make_rig(monkeypatch):
             get=settings.get, set=settings.__setitem__, remove=lambda k: settings.pop(k, None)
         ),
         subscribe=lambda *_: lambda: None,
+        webserver=SimpleNamespace(
+            register_dynamic_route=lambda *_, **__: None,
+            unregister_dynamic_route=lambda *_, **__: None,
+        ),
         players=SimpleNamespace(get_player=lambda _: None),
         player_queues=queues,
+        streams=SimpleNamespace(
+            _flow_audio_input=lambda queue, start_queue_item, pcm_format, **kwargs: None,
+            _item_audio_input=lambda queue, queue_item, player, pcm_format, **kwargs: None,
+            _part_audio_input=lambda stream, queue_item, **kwargs: None,
+        ),
         metadata=SimpleNamespace(get_image_proxy_id=lambda _provider, path: f"fixture-{path[:-4]}"),
         get_providers_for_user=lambda user: [account],
     )

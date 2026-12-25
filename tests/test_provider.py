@@ -2,15 +2,13 @@
 
 import asyncio
 import json
-import sys
-import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import PlaybackState, QueueOption
 
 from qqmusic_musicbuddy.client import ASSISTANT_MODULE, MusicBuddyError, Narration, Program, Song
 
@@ -164,7 +162,7 @@ async def test_chat_restores_history_and_replaces_next_in_order(rig, monkeypatch
             target, media = rig.queues.play_media.await_args.args
             assert target == "speaker" and [t.item_id for t in media] == expected
             assert rig.queues.play_media.await_args.kwargs == {
-                "option": QueueOption.REPLACE_NEXT,
+                "option": QueueOption.REPLACE,
                 "shuffle": False,
             }
         assert buddy.chat.await_args.args[0] == "original-session"
@@ -210,9 +208,16 @@ async def test_diary_empty_queue_and_existing_chat_song(rig):
     assert rig.queues.play_media.await_args.args[1].item_id == "99"
 
 
-async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig, monkeypatch):
+@pytest.mark.parametrize("player_status", ["unmuted", "muted", "unknown", "missing"])
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("fail_first", [False, True])
+@pytest.mark.parametrize("separate_ids", [False, True])
+async def test_background_voice_mixes_pcm_and_preserves_track(
+    rig, monkeypatch, separate_ids, fail_first, reopen, player_status
+):
     await rig.provider.handle_async_init()
     provider = rig.provider
+    provider.logger = Mock()
     mass = provider.mass
     queue = rig.queues.get("speaker")
     original = queue.current_item
@@ -225,45 +230,55 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
     buddy = SimpleNamespace(
         song_text=AsyncMock(return_value="Intro"),
         narration=AsyncMock(return_value=Narration("Intro", ("https://media.qq.com/1",), 200)),
+        continue_program=AsyncMock(return_value=Program("session", (), "")),
     )
     monkeypatch.setattr(rig.module, "build_client", lambda account: buddy)
-    monkeypatch.setitem(
-        sys.modules,
-        "music_assistant.models.player_protocol",
-        SimpleNamespace(NativeAnnouncementUnavailable=RuntimeError),
-    )
     mass.webserver = SimpleNamespace(
         auth=SimpleNamespace(get_user=AsyncMock(return_value=rig.user))
     )
     mass.create_task = asyncio.create_task
-    mass.streams = SimpleNamespace(get_announcement_url=lambda player: "local")
-    paths = []
+    mixed = []
 
-    async def announce(media, volume):
-        assert volume is None and media.media_type == MediaType.ANNOUNCEMENT
-        from io import BytesIO
+    async def mix_voice(queue_id, item_id, pcm):
+        assert queue_id == "speaker" and item_id == original.queue_item_id
+        assert pcm == bytes(480)
+        if fail_first and provider._mixer.play.await_count == 1:
+            raise MusicBuddyError("Stream disconnected")
+        assert queue.state == PlaybackState.PLAYING
+        provider._observe(queue_id)
+        await asyncio.sleep(0)
+        mixed.append(pcm)
 
-        from aiohttp import ClientSession
-
-        source = media.custom_data["announcement_url"]
-        assert source.startswith("http://127.0.0.1:")
-        paths.append(source)
-        async with ClientSession() as http, http.get(source) as response:
-            assert response.headers["Cache-Control"] == "no-store"
-            payload = await response.read()
-        with wave.open(BytesIO(payload), "rb") as voice:
-            assert voice.getframerate() == 24000 and voice.getnframes() == 240
-
-    protocol = SimpleNamespace(
-        provider=SimpleNamespace(domain="sendspin"),
-        protocol_id="test",
-        play_announcement=AsyncMock(side_effect=announce),
+    provider._mixer = SimpleNamespace(
+        active={} if reopen else {"speaker": {1}},
+        wait_active=AsyncMock(side_effect=lambda *_: bool(provider._mixer.active.get("speaker"))),
+        play=AsyncMock(side_effect=mix_voice),
+        close=Mock(),
     )
-    mass.players = SimpleNamespace(
-        get_player=lambda _: SimpleNamespace(player_id="test", volume_muted=False),
-        _announces_in_place=lambda *_: protocol,
+
+    async def reopen_stream(*args, **kwargs):
+        assert args == ("speaker", original.queue_item_id)
+        assert kwargs["seek_position"] == max(0, queue.corrected_elapsed_time)
+        queue.state = PlaybackState.PAUSED
+        provider._observe("speaker")
+        assert provider._playing["speaker"] == (original.queue_item_id, "timbre_luming")
+        queue.state = PlaybackState.PLAYING
+        provider._mixer.active["speaker"] = {1}
+
+    rig.queues.play_index.side_effect = reopen_stream
+    reported_player = (
+        None
+        if player_status == "missing"
+        else SimpleNamespace(
+            player_id="test",
+            volume_muted={"unmuted": False, "muted": True, "unknown": None}[player_status],
+        )
     )
-    rig.queues.player_id_for = lambda _: "test"
+    mass.players = SimpleNamespace(get_player=lambda _: reported_player)
+    if separate_ids:
+        rig.queues.player_id_for = lambda _: "test"
+    look_up = Mock(wraps=mass.players.get_player)
+    mass.players.get_player = look_up
     provider._decode = AsyncMock(return_value=bytes(480))
     await provider._current_text(rig.user)
     assert provider._player_snapshot()["description"] == "Intro"
@@ -271,10 +286,24 @@ async def test_background_voice_uses_only_native_overlay_and_preserves_track(rig
     for _ in range(2):
         await provider._queue_event(SimpleNamespace(object_id="speaker"))
     await provider._speaking["speaker"]
-    assert paths
-    protocol.play_announcement.assert_awaited_once()
-    buddy.narration.assert_awaited_once_with("session", 42, "timbre_luming")
+    if fail_first:
+        assert "speaker" not in provider._last_spoken
+        provider._observe("speaker")
+        assert provider._mixer.play.await_count == 1
+        provider._speech_retry["speaker"] = 0
+        await provider._queue_event(SimpleNamespace(object_id="speaker"))
+        await provider._speaking["speaker"]
+    look_up.assert_called_with("test" if separate_ids else "speaker")
+    assert mixed
+    assert provider._last_spoken["speaker"] == (original.queue_item_id, "timbre_luming")
+    expected = 2 if fail_first else 1
+    assert provider._mixer.play.await_count == expected
+    assert buddy.narration.await_count == expected
+    provider._observe("speaker")
+    assert provider._mixer.play.await_count == expected
     assert queue.current_item is original
+    assert rig.queues.play_index.await_count == int(reopen)
+    assert not provider._mix_starting
     rig.queues.play_media.assert_not_awaited()
     queue.state = PlaybackState.PAUSED
     provider._observe("speaker")
@@ -371,6 +400,23 @@ async def test_native_settings_and_console_access_are_independent(rig, monkeypat
     )
 
 
+@pytest.mark.parametrize("separate_ids", [False, True])
+async def test_settings_and_page_use_the_physical_player(rig, monkeypatch, separate_ids):
+    await rig.provider.handle_async_init()
+    player_id = "living-room" if separate_ids else "speaker"
+    if separate_ids:
+        rig.queues.player_id_for = lambda _: player_id
+    allowed = Mock(side_effect=lambda user, pid, player: pid == player_id)
+    monkeypatch.setattr(rig.module, "has_player_access", allowed)
+    entries = await rig.provider.get_config_entries()
+    assert any(entry.key == "musicbuddy_enabled" for entry in entries)
+    request = SimpleNamespace(method="GET")
+    state = await rig.provider.handle_page_request(request, "state")
+    assert state.status == 200
+    assert json.loads(state.body)["queue"]["tracks"]
+    allowed.assert_called_with(rig.user, player_id, None)
+
+
 async def test_forbidden_page_does_not_serve_assets_or_use_other_players(rig, monkeypatch):
     await rig.provider.handle_async_init()
     monkeypatch.setattr(rig.module, "has_player_access", lambda *_: False)
@@ -421,3 +467,97 @@ async def test_local_view_requires_reviewed_assets(rig, monkeypatch, tmp_path):
     write()
     with pytest.raises(ValueError, match="Unexpected QQ"):
         view.render_frame(tmp_path)
+
+
+async def test_player_selection_controls_the_chosen_queue_and_survives_restart(rig):
+    from copy import deepcopy
+
+    await rig.provider.handle_async_init()
+    speaker = rig.queues.get("speaker")
+    bedroom = deepcopy(speaker)
+    bedroom.queue_id = "bedroom"
+    bedroom.display_name = "卧室 · 小爱音箱"
+    bedroom.current_item.queue_id = "bedroom"
+    bedroom.current_item.queue_item_id = "bedroom-song"
+    rig.queues.all_queues = lambda: [speaker, bedroom]
+    rig.queues.get = lambda key: {"speaker": speaker, "bedroom": bedroom}.get(key)
+    old_items = rig.queues.items
+    rig.queues.items = lambda key, **kwargs: (
+        [bedroom.current_item] if key == "bedroom" else old_items(key, **kwargs)
+    )
+    rig.provider._select_player(rig.user, "bedroom")
+    state = rig.provider._page_state(rig.user)
+    assert state["selected_player"] == "bedroom"
+    assert state["queue"]["tracks"][0]["queue_item_id"] == "bedroom-song"
+    assert {p["id"] for p in state["players"]} == {"speaker", "bedroom"}
+    assert not rig.queues.play_media.called and not rig.queues.play_index.called
+    await rig.provider._transport({"item": "bedroom-song"}, rig.user)
+    rig.queues.resume.assert_awaited_once_with("bedroom")
+    await rig.provider.handle_async_init()
+    assert rig.provider._active_queue() is bedroom
+
+
+async def test_player_selection_rechecks_access_and_never_falls_back_when_offline(rig, monkeypatch):
+    from copy import deepcopy
+
+    await rig.provider.handle_async_init()
+    speaker = rig.queues.get("speaker")
+    bedroom = deepcopy(speaker)
+    bedroom.queue_id = "bedroom"
+    rig.queues.all_queues = lambda: [speaker, bedroom]
+    rig.queues.get = lambda key: {"speaker": speaker, "bedroom": bedroom}.get(key)
+    rig.provider._select_player(rig.user, "bedroom")
+    bedroom.available = False
+    assert rig.provider._active_queue() is None
+    with pytest.raises(MusicBuddyError, match="不可用"):
+        rig.provider._select_player(rig.user, "bedroom")
+    with pytest.raises(MusicBuddyError, match="播放器"):
+        await rig.provider._transport({"item": "fixture-a"}, rig.user)
+    rig.queues.resume.assert_not_awaited()
+    bedroom.available = True
+    monkeypatch.setattr(rig.provider, "_can_control", lambda user, key: key == "speaker")
+    assert rig.provider._active_queue() is None
+    assert [p["id"] for p in rig.provider._page_state(rig.user)["players"]] == ["speaker"]
+    with pytest.raises(MusicBuddyError, match="权限"):
+        rig.provider._select_player(rig.user, "bedroom")
+
+
+async def test_weather_city_setting_avoids_location_and_can_be_cleared(rig, monkeypatch):
+    await rig.provider.handle_async_init()
+    entries = await rig.provider.get_config_entries()
+    entry = next(entry for entry in entries if entry.key == "weather_city")
+    assert entry.default_value == "" and not entry.required
+    buddy = SimpleNamespace(
+        weather=AsyncMock(return_value={"AreaName": "深圳", "Phenomena": "晴", "Temperature": "24"})
+    )
+    monkeypatch.setattr(rig.module, "build_client", lambda _: buddy)
+    location = AsyncMock()
+    monkeypatch.setattr(rig.module, "location_weather", location)
+    config = rig.module.ProviderConfig.parse(
+        entries,
+        {
+            "type": "plugin",
+            "domain": "qqmusic_musicbuddy",
+            "instance_id": "musicbuddy-test",
+            "values": {"weather_city": " 深圳 "},
+        },
+    )
+    await rig.provider.update_config(config, {"values/weather_city"})
+    assert rig.provider._page_state(rig.user)["weather_city"] == "深圳"
+    assert (await rig.provider._weather(rig.account, {"city": ""}))["AreaName"] == "深圳"
+    buddy.weather.assert_awaited_once_with("深圳")
+    location.assert_not_awaited()
+    await rig.provider._weather(rig.account, {"city": "上海"})
+    buddy.weather.assert_awaited_with("上海")
+    blank = rig.module.ProviderConfig.parse(
+        entries,
+        {
+            "type": "plugin",
+            "domain": "qqmusic_musicbuddy",
+            "instance_id": "musicbuddy-test",
+            "values": {},
+        },
+    )
+    await rig.provider.update_config(blank, {"values/weather_city"})
+    with pytest.raises(MusicBuddyError, match="授权浏览器定位"):
+        await rig.provider._weather(rig.account, {"city": ""})

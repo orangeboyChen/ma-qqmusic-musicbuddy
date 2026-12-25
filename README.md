@@ -2,7 +2,7 @@
 
 [简体中文](./README.zh-CN.md)
 
-MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Supported Sendspin players can mix spoken introductions into playback after you close the page.
+MusicBuddy connects QQ Music’s original companion view to your Music Assistant (MA) queue. Chat about music, choose a voice, revisit the companion diary and play recommendations on the selected player. Spoken introductions continue after you close the page. The server mixes narration into MA’s music PCM stream, briefly lowering the music and restoring its volume afterward. Players receive one encoded stream; no announcement capability is required.
 
 This alpha plugin requires a connected QQ Music provider and an account with access to MusicBuddy. It has yet to be listed in the MA community catalog. Use the source installation below to test it.
 
@@ -24,19 +24,34 @@ Open [Music Assistant](http://127.0.0.1:18095), sign in to **QQ Music** under mu
 
 For an existing development server, point `--dev-providers-dir` at the repository root with `PYTHONDEVMODE=1`. Place `musicbuddy-view.zip` in the server’s data directory. The plugin verifies the local archive before loading it into memory. A missing archive or a changed file blocks the view. The compiled bridge ships in the provider folder.
 
+The view uses classic mode, without companion role switching.
+
 ## Settings and playback
 
 | Setting | Effect |
 | --- | --- |
 | MusicBuddy | Off initially. Enables the companion for the active queue. Turning it off keeps the queue. |
-| Spoken introductions | Allows background commentary on Sendspin players with native mixing. |
+| Player | Select the MA player next to the original playback controls. Each user’s selection is remembered; unavailable outputs are disabled. Selecting a player changes the controlled queue and does not transfer an existing queue. |
+| Spoken introductions | Mixes commentary into the music stream on the server. |
+| Weather city | Enter a fixed city to use its weather without browser location permission. Leave blank to use browser location or the page’s city picker. |
 | Voice | Choose a voice here or in the original view’s 设置 panel. |
+| Message to MusicBuddy | Enter text and save to send it. Success clears the field; failure keeps the form draft for retry. Empty input sends nothing. This works with the standard MA frontend without rebuilding the image. |
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
 | Narration domains | Advanced allowlist of QQ narration hosts. |
 
-Try asking for a recommendation. Check the upcoming items in MA after the reply. The plugin keeps the current track and items the player has already committed to. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
+Scene selection is remembered per MA user. Choosing a different scene uses the original new-conversation recommendation flow with that scene; restoring a saved selection does not send an extra chat turn.
+
+Try asking for a recommendation. A returned playlist replaces the queue and immediately starts its first track, preserving recommendation order. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
 
 On phones, swipe left for chat, swipe right to return and tap the list icon for the queue sheet. Use the weather panel to select a city manually when the MA sandbox blocks device location.
+
+With spoken introductions enabled, tracks from other sources also try QQ narration. The plugin searches the selected QQ source by title and artist, then checks recording version, artists, album and duration (or a matching ISRC). Confident matches are passed to QQ's native `UpdateSongText` preparation operation before requesting the selected voice. Playback stays on the original source with its artwork and lyrics. Missing or conflicting metadata, unmatched tracks and unavailable QQ speech are skipped. Matches are cached for six hours, misses for five minutes; no QQ music stream is fetched for matching. Cross-source narration does not enable QQ queue continuation for that source.
+
+When the remaining queue, including the current track, reaches four songs, background continuation uses the native QQ `continue` intent and appends recommendations without interrupting playback. It works with the page closed and speech disabled. Failed attempts retry on playback events after at least 60 seconds; disabling MusicBuddy, stopping playback or changing sessions discards obsolete results.
+
+Replacing the queue after a chat recommendation retries transient failures up to three attempts, with a 15-second timeout per attempt. It reuses resolved metadata and checks whether MA already applied the playlist before retrying playback. Changing the player, conversation, switch or queue cancels obsolete retries.
+
+Browser location requires HTTPS and permission. A sandboxed provider page first opens a local top-level permission helper and returns to the original view after consent; the QQ view remains sandboxed. Denied permission leaves manual city selection available. The in-app bridge can request location from its trusted outer page.
 
 ## Optional in-app sidebar
 
@@ -67,9 +82,9 @@ The browser test uses fixture responses and a silent queue. To preview the real 
 
 ## Privacy and compatibility
 
-MA keeps QQ credentials on the server. Chat text, song identifiers and enabled narration requests go to QQ. Keep temporary provider page URLs private. QQ receives city queries. When needed, [Open-Meteo](https://open-meteo.com/) handles city searches and forecasts. If you grant device location access in a supported browser context, coordinates rounded to two decimal places go to [Nominatim](https://nominatim.openstreetmap.org/) for city lookup and Open-Meteo for weather. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+MA keeps QQ credentials on the server. Chat text, song identifiers and enabled narration requests go to QQ. With spoken introductions enabled, titles and artist names from other sources also go to the selected QQ source to find matching tracks. Keep temporary provider page URLs private. QQ receives city queries. When needed, [Open-Meteo](https://open-meteo.com/) handles city searches and forecasts. If you grant device location access in a supported browser context, coordinates rounded to two decimal places go to [Nominatim](https://nominatim.openstreetmap.org/) for city lookup and Open-Meteo for weather. Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-The bridge targets QQ Music for Mac 11.12.0 (73289) and QQ’s `ai_radio` web build with runtime `d6111369e38e3617f3fc`. It uses internal MA QQ Music and Sendspin interfaces. Changes to these interfaces or QQ’s web build may require a plugin update.
+The plugin integrates QQ Music’s original MusicBuddy view with MA. It uses internal MA QQ Music interfaces and private PCM stream entry points, verified against MA 2.11.2 and the tested development build. Existing queue metadata, album artwork and lyrics remain attached to the original track. Audio already buffered by the player can delay narration; a stream started before the plugin was loaded is reopened at its current position to attach the mixer. Changes to these interfaces or QQ’s web build may require a plugin update.
 
 ## License
 

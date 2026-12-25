@@ -2,6 +2,7 @@
 
 import argparse
 from base64 import b64decode
+from copy import deepcopy
 from time import monotonic
 from types import SimpleNamespace
 
@@ -64,6 +65,24 @@ class FixtureBuddy:
 def preview(monkeypatch):
     """Expose the plugin under a sandboxed provider-page path."""
     rig = make_rig(monkeypatch)
+    main_queue = rig.queues.get("speaker")
+    choices = [main_queue]
+    for queue_id, name, available in (
+        ("bedroom", "卧室 · 小爱音箱", True),
+        ("desktop", "书房 · 桌面音箱", True),
+        ("offline", "阳台 · 音箱", False),
+    ):
+        queue = deepcopy(main_queue)
+        queue.queue_id, queue.display_name, queue.available = queue_id, name, available
+        queue.active, queue.items, queue.current_item = False, 0, None
+        choices.append(queue)
+    main_queue.display_name = "客厅 · 小爱音箱"
+    original_items = rig.queues.items
+    rig.queues.all_queues = lambda: choices
+    rig.queues.get = lambda key: next((queue for queue in choices if queue.queue_id == key), None)
+    rig.queues.items = lambda queue_id, **kwargs: (
+        original_items(queue_id, **kwargs) if queue_id == "speaker" else []
+    )
     rig.account.get_track.side_effect = lambda song_id: SimpleNamespace(
         item_id=song_id, name=f"测试曲目 {song_id}", available=True
     )
@@ -133,6 +152,43 @@ def preview(monkeypatch):
             return web.Response(text=(rig.module.WEB_DIR / name).read_text(encoding="utf-8"))
         return await rig.provider.handle_page_request(request, request.match_info["tail"])
 
+    async def configure_weather(request):
+        from music_assistant_models.config_entries import ProviderConfig
+
+        city = (await request.json()).get("city", "")
+        entries = await rig.provider.get_config_entries()
+        config = ProviderConfig.parse(
+            entries,
+            {
+                "type": "plugin",
+                "domain": "qqmusic_musicbuddy",
+                "instance_id": "musicbuddy-test",
+                "values": {"weather_city": city},
+            },
+        )
+        await rig.provider.update_config(config, {"values/weather_city"})
+        return web.json_response({"city": rig.provider._weather_city()})
+
+    async def in_app(_request):
+        return web.Response(
+            content_type="text/html",
+            text=(
+                '<iframe id="buddy" title="MA MusicBuddy" '
+                'style="position:fixed;inset:0;width:100%;height:100%;border:0" '
+                'src="/assets/musicbuddy/connected.html#' + PAGE + '" '
+                'sandbox="allow-scripts allow-same-origin" allow="geolocation \'self\'"></iframe>'
+            ),
+        )
+
+    async def trusted(request):
+        name = request.match_info["asset"]
+        if name not in {"connected.html", "bridge-host.js"}:
+            raise web.HTTPNotFound
+        return web.Response(
+            text=(rig.module.WEB_DIR / name).read_text(),
+            content_type="text/html" if name.endswith(".html") else "application/javascript",
+        )
+
     async def cover(request):
         asset = FIXTURE_COVERS.get(request.match_info["asset"])
         if asset is None:
@@ -144,6 +200,11 @@ def preview(monkeypatch):
     from os import environ
 
     rig.provider.mass.storage_path = environ.get("MUSICBUDDY_VIEW_DIR", "/nonexistent")
+    app.router.add_get("/musicbuddy/location/", rig.provider._location_page)
+    app.router.add_get("/musicbuddy/location/location.js", rig.provider._location_page)
+    app.router.add_post("/fixture/weather-city", configure_weather)
+    app.router.add_get("/in-app", in_app)
+    app.router.add_get("/assets/musicbuddy/{asset}", trusted)
     app.router.add_get("/", home)
     app.router.add_get("/imageproxy/{asset}", cover)
     app.router.add_route("*", PAGE + "{tail:.*}", page)

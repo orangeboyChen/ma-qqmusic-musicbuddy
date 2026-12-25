@@ -8,7 +8,8 @@
     "@orangeboyChen"
   ],
   "requirements": [
-    "qqmusic-api-python==0.9.1"
+    "qqmusic-api-python==0.9.1",
+    "numpy==2.3.5"
   ],
   "documentation": "https://github.com/orangeboyChen/ma-qqmusic-musicbuddy",
   "multi_instance": false,

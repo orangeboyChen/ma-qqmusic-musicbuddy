@@ -267,7 +267,7 @@ index 0000000..0e01cb0
 +    :title="$t('music_buddy')"
 +    class="block size-full border-0"
 +    referrerpolicy="no-referrer"
-+    sandbox="allow-scripts"
++    sandbox="allow-scripts allow-same-origin"
 +    allow="geolocation 'self'"
 +  ></iframe>
 +</template>
