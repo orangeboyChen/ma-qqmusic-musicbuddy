@@ -91,7 +91,7 @@ function client(port: MessagePort) {
     const timer = window.setTimeout(() => {
       pending.delete(id);
       reject(new Error("Music Assistant 等待响应超时。"));
-    }, 40000);
+    }, command.action === "chat" ? 90000 : 40000);
     pending.set(id, {resolve: (value) => { resolve(value as T); }, reject, timer});
     port.postMessage({...command, id});
   });
@@ -114,6 +114,7 @@ function chatContext(hint: unknown, fallback: string) {
 
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
   let scene = "";
+  let viewSession = "ma-musicbuddy";
   const knownTitles = new Set<string>();
   function normalize(title: string) {
     return title.replace(/^《|》$/gu, "").replace(/\s+|[（(][^（）()]*[）)]/gu, "").toLowerCase();
@@ -169,6 +170,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
           ...context,
         });
+        if (!param.sessionID) viewSession = "ma-musicbuddy-" + result.turn;
         if (result.queue) {
           adopt(result.queue);
           const update = playerState();
@@ -183,7 +185,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         return {
           code: 0,
           data: {
-            retCode: 0, sessionID: "ma-musicbuddy", userMsgID: param.userMsgClientKey,
+            retCode: 0, sessionID: viewSession, userMsgID: param.userMsgClientKey,
             respMsg: {
               text: finalChunk ? reply.slice(0, split) : reply, msgId: result.turn, chunkIdx: 0,
               isLastChunk: finalChunk ? 0 : 1, msgTimestampMs: result.thinking_ms || Date.now(),
@@ -368,7 +370,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     }
     if (params.cmd === 3) {
       queueMicrotask(() => callback?.({
-        ...playerState(), sessionId: "ma-musicbuddy", timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice),
+        ...playerState(), sessionId: viewSession, timbre: state.selectedVoice ?? "", setting: settings(state.selectedVoice),
       }));
     }
     if (params.cmd === 2 && typeof params.timbre === "string") {

@@ -3,9 +3,10 @@ import {expect, test, type Page} from "@playwright/test";
 async function originalFixture(page: Page) {
   await page.route("**/frame", async (route) => {
     const assets = await page.request.get("/provider_page/local-preview/bridge-frame.js");
+    const adapter = await assets.text();
     const style = await page.request.get("/provider_page/local-preview/frame.html");
     const view = (await style.text()).replace("__NONCE__", "testnonce").replace("<!-- local scripts -->",
-      '<script nonce="testnonce">' + fixtureRuntime + "\n" + (await assets.text()) + '</script>');
+      () => '<script nonce="testnonce">' + fixtureRuntime + "\n" + adapter + '</script>');
     await route.fulfill({contentType: "text/plain", body:view,headers: {"Access-Control-Allow-Origin":"*"}});
   });
 }
@@ -197,6 +198,33 @@ for (const width of [1280, 393]) {
   });
 }
 
+for (const width of [1440, 393]) {
+  test(`new dialog starts a fresh session and subsequent chat continues it at width ${String(width)}`, async ({page}) => {
+    await originalFixture(page);
+    await page.setViewportSize({width, height: 900});
+    await page.goto("/");
+    const original = page.frameLocator("#original");
+    const input = original.getByRole("textbox", {name: "聊天消息"});
+    await input.fill("旧对话");
+    await input.press("Enter");
+    await expect(original.getByText("你好。说说今天想听的歌。", {exact: true})).toBeVisible();
+    const previousSession = await original.locator("#js_app").getAttribute("data-session");
+    const fresh = page.waitForRequest((r) => r.url().endsWith("/chat"));
+    await original.getByRole("button", {name: "开启新对话", exact: true}).click();
+    expect((await fresh).postDataJSON()).toMatchObject({new_session: true, message: "推荐歌曲", intent: "plan_today"});
+    await expect(original.getByText("你好。说说今天想听的歌。", {exact: true})).toBeVisible();
+    await expect(original.locator("#js_app")).not.toHaveAttribute("data-session", previousSession ?? "");
+    const currentSession = await original.locator("#js_app").getAttribute("data-session");
+    const next = page.waitForRequest((r) => r.url().endsWith("/chat"));
+    await input.fill("继续这个新对话");
+    await input.press("Enter");
+    expect((await next).postDataJSON()).toMatchObject({new_session: false, message: "继续这个新对话"});
+    await expect(original.getByText(/收到。这是/)).toBeVisible();
+    await expect(original.locator("#js_app")).toHaveAttribute("data-session", currentSession ?? "");
+    await expect(page.getByRole("status")).toBeHidden();
+  });
+}
+
 test("location helper rejects external return addresses and reports denied permission", async ({page}) => {
   await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("https://example.com/"));
   await expect(page.getByRole("button", {name: "允许浏览器获取位置"})).toBeDisabled();
@@ -256,6 +284,18 @@ const fixtureRuntime = `
             root.querySelector('ul').append(row);
           }
         }});
+        let sessionID = "";
+        const create = document.createElement("button");
+        create.textContent = "开启新对话";
+        root.querySelector(".ai_radio_top_actions").append(create);
+        create.onclick = async () => {
+          const service = new (require(496).a)();
+          const [reply] = await service.request({module: 'music.aiAssistant.AiAssistantCtrlCenter',
+            method: 'AiAssist', param: {sessionID: "", userMsgText: "推荐歌曲", hintPayload: '{"intent":"plan_today"}'}});
+          sessionID = reply.data.sessionID;
+          root.dataset.session = sessionID;
+          root.querySelector('p').textContent = reply.data.respMsg.text;
+        };
         form.onsubmit = async (event) => {
           event.preventDefault();
           if (event.submitter !== chat || !input.value.trim()) return;
@@ -263,7 +303,9 @@ const fixtureRuntime = `
           input.value = "";
           const service = new (require(496).a)();
           const [reply] = await service.request({module: 'music.aiAssistant.AiAssistantCtrlCenter',
-            method: 'AiAssist', param: {userMsgText: text}});
+            method: 'AiAssist', param: {userMsgText: text, sessionID}});
+          sessionID = reply.data.sessionID;
+          root.dataset.session = sessionID;
           root.querySelector('p').textContent = reply.data.respMsg.text;
         };
         voice.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'timbre_jinyi'},

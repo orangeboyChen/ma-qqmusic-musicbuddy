@@ -13,3 +13,11 @@ The plugin adapts these operations to MA queue events and `QueueOption.ADD`. Exp
 ## Introduction preparation for matched tracks
 
 `QMAIRadioUpdateSongTextCgi` at `0x100401f8c` names `music.modio.ModioSong.UpdateSongText`. Its parameter builder at `0x100401fb0` sends `session_id` and `songids`. `QMRadioManager aiRadioUpdateSongTextWithSessionId:` at `0x1001bfd8c` collects numeric IDs from remaining tracks and sends this operation before consuming prepared introductions. Cross-source narration uses the same business operation for the metadata-matched QQ ID, without adding a QQ track to MA's queue or altering the original media item.
+
+## New conversation
+
+The pinned original view's `startNewDialog` shows its own QQ confirmation popup, then calls `AiAssist` with an empty `sessionID`, `userMsgText: "推荐歌曲"` and `hintPayload.intent: "plan_today"`. It replaces the visible messages only after a successful reply. Subsequent typed messages include the new session. This is not a periodic chat probe and does not require deleting the old conversation on the server.
+
+The ARM64 business dispatcher `aiRadioDispatchWebCmd:` at `0x1001baeb0` reads `sessionId`, applies it through `setRadio:sessionId:` at `0x1001bb0b4`, and returns `currentAIRadioSessionId` in its state response (`0x1001bb574`, `0x1001bbb24`). `aiRadioNoticeWebWithRefreshConversation` at `0x1001be404` also pushes a refresh command to the view. The MA bridge therefore keeps a new opaque view session for each successful new dialog, instead of returning the same constant for every dialog. Real QQ session identifiers remain on the server.
+
+Local browser verification uses the actual pinned view with synthetic responses, including confirming and cancelling its popup on desktop and mobile. It does not establish the behavior of a particular remote browser or QQ account.

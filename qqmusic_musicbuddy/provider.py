@@ -56,6 +56,9 @@ CONF_WEATHER_CITY = "weather_city"
 CONF_NARRATION_HOSTS = "narration_hosts"
 # QQ Music for Mac 11.12.0 encodes cv as major * 10000 + minor * 100 + patch.
 MAC_CHAT_COMM = {"ct": 6, "cv": 111200, "platform": "wk_v17"}
+QUEUE_SYNC_ATTEMPTS = 3
+QUEUE_SYNC_TIMEOUT = 15
+QUEUE_SYNC_BACKOFF = 0.5
 # Mac QMRadioManager allows continuation when count - playIndex <= 4.
 REFILL_REMAINING = 4
 REFILL_RETRY_SECONDS = 60
@@ -914,8 +917,18 @@ class MusicBuddyProvider(PluginProvider):
                 try:
                     await self._sync(queue, user, account, program)
                     result["queue"] = self._player_snapshot()
-                except (MusicAssistantError, MusicBuddyError, TimeoutError) as err:
-                    result["queue_error"] = f"MA 未能更新待播列表 ({type(err).__name__})。"
+                except (
+                    MusicAssistantError,
+                    MusicBuddyError,
+                    TimeoutError,
+                    ClientError,
+                    OSError,
+                ) as err:
+                    result["queue_error"] = (
+                        "MA 更新待播列表多次超时。请稍后重试。"
+                        if isinstance(err, TimeoutError)
+                        else f"MA 未能更新待播列表 ({type(err).__name__})。"
+                    )
         if selected and self._same_queue(selected):
             self._observe(selected.queue_id)
         return result
@@ -936,16 +949,93 @@ class MusicBuddyProvider(PluginProvider):
     async def _sync(
         self, queue: PlayerQueue, user: User, account: QQMusicProvider, program: Program
     ) -> None:
-        """Start the exact new recommended playlist, in its returned order."""
-        async with asyncio.timeout(8):
-            resolved = await self._tracks(account, [song.id for song in program.songs])
-            tracks = [track for _, track in resolved]
-            ids = {track.item_id: song_id for song_id, track in resolved}
-            if not tracks or not self._same_queue(queue) or not self._enabled(user):
-                raise MusicBuddyError("Recommendations or player no longer available")
-            await self.mass.player_queues.play_media(
-                queue.queue_id, tracks, option=QueueOption.REPLACE, shuffle=False
+        """Retry transient failures without replaying an already applied replacement."""
+        controller = self.mass.player_queues
+        station = self._stations[queue.queue_id]
+        original = tuple(
+            item.queue_item_id for item in controller.items(queue.queue_id, limit=queue.items)
+        )
+        resolved: list[tuple[int, Any]] | None = None
+        submitted = False
+
+        def check_context() -> None:
+            if (
+                self._closing
+                or not self._same_queue(queue)
+                or not self._enabled(user)
+                or self._stations.get(queue.queue_id) is not station
+                or station.get("session") != program.session_id
+                or station.get("user") != user.user_id
+                or station.get("account") != account.instance_id
+            ):
+                raise MusicBuddyError("播放器或会话已更改。推荐未入队。")
+
+        for attempt in range(QUEUE_SYNC_ATTEMPTS):
+            check_context()
+            items = controller.items(queue.queue_id, limit=queue.items)
+            applied = bool(
+                submitted
+                and resolved
+                and [self._target(station, item) for item in items]
+                == [track.item_id for _, track in resolved]
             )
+            if not applied and tuple(item.queue_item_id for item in items) != original:
+                raise MusicBuddyError("待播列表已更改。已取消自动重试。")
+            try:
+                async with asyncio.timeout(QUEUE_SYNC_TIMEOUT):
+                    if resolved is None:
+                        resolved = await self._tracks(account, [song.id for song in program.songs])
+                    if not resolved:
+                        raise MusicBuddyError("没有可播放的推荐曲目。")
+                    check_context()
+                    if applied:
+                        # play_media may time out after loading the queue. Preserve that list
+                        # and its position if playback already started.
+                        if not (
+                            queue.state == PlaybackState.PLAYING
+                            and queue.current_item
+                            and queue.current_item.queue_item_id
+                            in {item.queue_item_id for item in items}
+                        ):
+                            await controller.play_index(queue.queue_id, items[0].queue_item_id)
+                    else:
+                        current = controller.items(queue.queue_id, limit=queue.items)
+                        if tuple(item.queue_item_id for item in current) != original:
+                            raise MusicBuddyError("待播列表已更改。已取消自动重试。")
+                        submitted = True
+                        await controller.play_media(
+                            queue.queue_id,
+                            [track for _, track in resolved],
+                            option=QueueOption.REPLACE,
+                            shuffle=False,
+                        )
+                break
+            except (TimeoutError, ClientError, OSError) as err:
+                self.logger.warning(
+                    "MusicBuddy queue update attempt %s/%s failed (%s)",
+                    attempt + 1,
+                    QUEUE_SYNC_ATTEMPTS,
+                    type(err).__name__,
+                )
+                if attempt + 1 == QUEUE_SYNC_ATTEMPTS:
+                    check_context()
+                    current = controller.items(queue.queue_id, limit=queue.items)
+                    if (
+                        submitted
+                        and resolved
+                        and [self._target(station, item) for item in current]
+                        == [track.item_id for _, track in resolved]
+                        and queue.state == PlaybackState.PLAYING
+                        and queue.current_item
+                        and queue.current_item.queue_item_id
+                        in {item.queue_item_id for item in current}
+                    ):
+                        break
+                    raise
+                await asyncio.sleep(QUEUE_SYNC_BACKOFF * 2**attempt)
+        check_context()
+        assert resolved is not None
+        ids = {track.item_id: song_id for song_id, track in resolved}
         station = self._stations[queue.queue_id]
         if station["user"] != user.user_id or station["account"] != account.instance_id:
             return

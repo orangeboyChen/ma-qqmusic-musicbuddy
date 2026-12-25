@@ -46,6 +46,8 @@ With spoken introductions enabled, tracks from other sources also try QQ narrati
 
 When the remaining queue, including the current track, reaches four songs, background continuation uses the native QQ `continue` intent and appends recommendations without interrupting playback. It works with the page closed and speech disabled. Failed attempts retry on playback events after at least 60 seconds; disabling MusicBuddy, stopping playback or changing sessions discards obsolete results.
 
+Replacing the queue after a chat recommendation retries transient failures up to three attempts, with a 15-second timeout per attempt. It reuses resolved metadata and checks whether MA already applied the playlist before retrying playback. Changing the player, conversation, switch or queue cancels obsolete retries.
+
 Browser location requires HTTPS and permission. A sandboxed provider page first opens a local top-level permission helper and returns to the original view after consent; the QQ view remains sandboxed. Denied permission leaves manual city selection available. The in-app bridge can request location from its trusted outer page.
 
 ## Optional in-app sidebar
