@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, perf_counter
@@ -37,7 +38,17 @@ from qqmusic_api.core.exceptions import CgiApiException, GlobalApiError, HTTPErr
 from qqmusic_api.core.request import CgiRequest
 from qqmusic_api.modules.song import SongQueryInfo
 
-from .client import MAX_TRACKS, SCENES, MusicBuddy, MusicBuddyError, Program
+from .chat_stream import ChatRun
+from .client import (
+    MAX_TRACKS,
+    SCENES,
+    MusicBuddy,
+    MusicBuddyError,
+    Program,
+    ProgressCallback,
+    history_key,
+)
+from .favorites import Favorites
 from .matching import TrackIdentity, choose_match
 from .stream_mix import StreamMixer
 from .weather import city_weather, location_weather
@@ -169,6 +180,10 @@ class MusicBuddyProvider(PluginProvider):
     async def handle_async_init(self) -> None:
         """Initialize the transient state of the page."""
         self._conversations: dict[str, Conversation] = {}
+        self._chat_runs: dict[str, ChatRun] = {}
+        self._favorites = Favorites()
+        self._dialog_revisions: dict[str, dict[str, str]] = {}
+        self._message_aliases: dict[tuple[str, str], dict[str, str]] = {}
         self._settings_key = f"musicbuddy/{self.instance_id}"
         self._selected_voices: dict[str, str | None] = dict(
             self.mass.config.get(f"{self._settings_key}/voices", {})
@@ -238,6 +253,7 @@ class MusicBuddyProvider(PluginProvider):
             self._unsubscribe()
             self._unsubscribe = None
         tasks = (
+            *(run.task for run in self._chat_runs.values() if run.task),
             *self._speaking.values(),
             *self._text_tasks,
             *self._refilling.values(),
@@ -247,6 +263,7 @@ class MusicBuddyProvider(PluginProvider):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._chat_runs.clear()
         self._speaking.clear()
         self._refilling.clear()
         self._match_tasks.clear()
@@ -535,6 +552,7 @@ class MusicBuddyProvider(PluginProvider):
                 }
             )
         return {
+            "player_id": self._queue_player_id(queue.queue_id),
             "tracks": tracks,
             "description": self._description(
                 queue.queue_id, tracks[current - 1 :] if current else []
@@ -563,6 +581,7 @@ class MusicBuddyProvider(PluginProvider):
                 }
                 for queue in self._visible_queues(user)
             ],
+            "dialog_revisions": self._dialog_revisions.get(user.user_id, {}),
             "weather_city": self._weather_city(),
             "scene": self._scenes.get(user.user_id, "default"),
             "selected_player": selected.queue_id
@@ -654,6 +673,9 @@ class MusicBuddyProvider(PluginProvider):
             return await _json_response(self._page_state(user))
         if request.method != "POST" or path not in {
             "chat",
+            "chat/start",
+            "chat/poll",
+            "chat/abort",
             "player",
             "timbres",
             "hints",
@@ -664,6 +686,7 @@ class MusicBuddyProvider(PluginProvider):
             "voice",
             "weather",
             "transport",
+            "favorites",
             "companion",
         }:
             raise web.HTTPNotFound
@@ -748,6 +771,24 @@ class MusicBuddyProvider(PluginProvider):
             except MusicBuddyError as err:
                 return await _json_response({"error": str(err)}, status=400)
 
+        if path == "favorites":
+            try:
+                return await _json_response(await self._favorite_request(user, data))
+            except CgiApiException, GlobalApiError, HTTPError:
+                return await _json_response(
+                    {"error": "QQ 音乐收藏操作失败。请稍后重试。"}, status=400
+                )
+            except (
+                MusicBuddyError,
+                MusicAssistantError,
+                ClientError,
+                TimeoutError,
+                OSError,
+            ) as err:
+                return await _json_response(
+                    {"error": str(err) or "收藏操作超时。请重试。"}, status=400
+                )
+
         if path == "transport":
             try:
                 await self._transport(data, user)
@@ -756,6 +797,48 @@ class MusicBuddyProvider(PluginProvider):
                 return await _json_response({"error": str(err)}, status=400)
 
         conversation = self._conversations.setdefault(user.user_id, Conversation())
+        if path == "chat/start":
+            try:
+                account = self._account(user, data.get("account_id"))
+                message = data.get("message")
+                if not isinstance(message, str) or not message.strip() or len(message) > 1000:
+                    raise MusicBuddyError("请输入 1 到 1000 个字符。")
+                if not self._enabled(user) or not (queue := self._active_queue()):
+                    raise MusicBuddyError("请先打开右上角的音乐搭子。")
+                prior = self._chat_runs.get(user.user_id)
+                if prior and prior.task and not prior.task.done():
+                    if data.get("new_session") is not True:
+                        raise MusicBuddyError("上一条消息正在回复。请稍候。")
+                    prior.task.cancel()
+                    await asyncio.gather(prior.task, return_exceptions=True)
+                run = ChatRun(account.instance_id, queue.queue_id)
+                self._chat_runs[user.user_id] = run
+                run.task = self.mass.create_task(self._run_chat(user, conversation, data, run))
+                return await _json_response({"turn": run.turn, "started_ms": run.started_ms})
+            except MusicBuddyError as err:
+                return await _json_response({"error": str(err)}, status=400)
+        if path in {"chat/poll", "chat/abort"}:
+            run = self._chat_runs.get(user.user_id)
+            if not run or data.get("turn") != run.turn:
+                return await _json_response({"error": "该回复已结束或被新对话替换。"}, status=410)
+            try:
+                self._account(user, run.account_id)
+                if not self._can_control(user, run.queue_id):
+                    raise MusicBuddyError("播放器访问权限已更改。")
+            except MusicBuddyError as err:
+                if run.task:
+                    run.task.cancel()
+                return await _json_response({"error": str(err)}, status=403)
+            if path == "chat/abort":
+                if run.task and not run.task.done():
+                    run.task.cancel()
+                    await asyncio.gather(run.task, return_exceptions=True)
+                return await _json_response({})
+            cursor = data.get("cursor")
+            if type(cursor) is not int or cursor < 0:
+                raise web.HTTPBadRequest(text="Invalid reply cursor")
+            await run.wait(cursor)
+            return await _json_response(run.poll(cursor))
         if path == "history":
             try:
                 account = self._account(user, data.get("account_id"))
@@ -763,6 +846,16 @@ class MusicBuddyProvider(PluginProvider):
                 if not session:
                     return await _json_response([])
                 messages = await build_client(account).history(session)
+                aliases = self._message_aliases.get((user.user_id, account.instance_id), {})
+                for message in messages:
+                    if alias := aliases.get(message.get("msgId", "")):
+                        message["msgId"] = alias
+                        if message.get("msgType") == 1:
+                            hint = json.loads(message.get("hintPayload") or "{}")
+                            hint["userMsgClientKey"] = alias
+                            message["hintPayload"] = json.dumps(hint)
+                        elif conversation.program and alias == conversation.turn:
+                            message["progress"] = conversation.program.progress
                 return await _json_response(messages)
             except MusicBuddyError:
                 return await _json_response([])
@@ -821,10 +914,14 @@ class MusicBuddyProvider(PluginProvider):
             pass
         return local
 
-    async def _tracks(self, account: QQMusicProvider, ids: list[int]) -> list[tuple[int, Any]]:
+    async def _tracks(
+        self, account: QQMusicProvider, ids: list[int], song_type: int = 0
+    ) -> list[tuple[int, Any]]:
         """Resolve QQ metadata in recommendation order through the connected MA source."""
         result = await account._run_with_session(
-            account._qq_song.query_song([SongQueryInfo(id=song_id) for song_id in ids])
+            account._qq_song.query_song(
+                [SongQueryInfo(id=song_id, song_type=song_type) for song_id in ids]
+            )
         )
 
         def parse() -> list[tuple[int, Any]]:
@@ -839,14 +936,136 @@ class MusicBuddyProvider(PluginProvider):
 
         return await asyncio.to_thread(parse)
 
+    async def _favorite_request(self, user: User, data: dict[str, Any]) -> dict[str, Any]:
+        """Read and edit QQ likes or the caller's MA favorites for other sources."""
+        account = self._account(user, data.get("account_id"))
+        songs = data.get("songs")
+        if not isinstance(songs, list) or not 1 <= len(songs) <= 100:
+            raise MusicBuddyError("无效的收藏查询。")
+        favorite = data.get("favorite")
+        if favorite is not None:
+            if (
+                type(favorite) is not bool
+                or len(songs) != 1
+                or not has_scope(user, Scope.LIBRARY_WRITE)
+            ):
+                raise MusicBuddyError("没有修改收藏的权限。")
+        parsed = []
+        for song in songs:
+            if not isinstance(song, dict):
+                raise MusicBuddyError("无效的歌曲信息。")
+            ident, kind = song.get("id"), song.get("type", 0)
+            if (
+                type(ident) is not int
+                or not 0 < ident < 2**53
+                or type(kind) is not int
+                or not -1 <= kind <= 255
+            ):
+                raise MusicBuddyError("无效的歌曲信息。")
+            parsed.append((ident, kind))
+        queue = self._active_queue()
+        rows = (
+            {
+                self._row_ids.get(item.queue_item_id): item
+                for item in self.mass.player_queues.items(queue.queue_id, limit=queue.items)
+            }
+            if queue
+            else {}
+        )
+        mids = {}
+        for ident, kind in parsed:
+            if kind == -1:
+                if ident not in rows:
+                    raise MusicBuddyError("待播列表已更新。请重试。")
+                if mid := self._target(
+                    {"user": user.user_id, "account": account.instance_id}, rows[ident]
+                ):
+                    mids[ident] = mid
+        info = (
+            await account._resolve_song_info_batch(list(dict.fromkeys(mids.values())))
+            if mids
+            else {}
+        )
+        liked: set[tuple[int, int]] | None = None
+        states = []
+        for ident, kind in parsed:
+            media = None
+            if kind == -1:
+                if mid := mids.get(ident):
+                    if mid not in info:
+                        raise MusicBuddyError("未能查询对应歌曲。")
+                    ident, kind = info[mid]
+                else:
+                    media = rows[ident].media_item
+            if media is not None:
+                if favorite is not None:
+                    await self.mass.music.set_item_favorite(media, True if favorite else None)
+                item = await self.mass.music.get_item(
+                    media.media_type, media.item_id, media.provider, allow_update_metadata=False
+                )
+                states.append(item.favorite is True)
+                continue
+            if favorite is not None:
+                from music_assistant.helpers.provider_access import source_owner
+
+                if source_owner(self.mass, account.instance_id) not in (None, user.user_id):
+                    raise MusicBuddyError("不能修改其他用户 QQ 音乐账号的收藏。")
+                await self._favorites.write(account, (ident, kind), favorite)
+                states.append(favorite)
+            else:
+                if liked is None:
+                    liked = await self._favorites.read(account)
+                states.append((ident, kind) in liked)
+        return {"state": states}
+
     async def _select_song(self, user: User, queue: PlayerQueue, data: dict[str, Any]) -> None:
         """Handle an explicit song selection from the chat or diary, even on an empty queue."""
         account = self._account(user, data.get("account_id"))
         song_id, title = data.get("song_id"), data.get("title")
+        controller = self.mass.player_queues
+        if song_id is None and isinstance(title, str):
+            title = title.strip().removeprefix("《").removesuffix("》").strip()
+            if not 0 < len(title) <= 150:
+                raise MusicBuddyError("未收到有效的歌曲信息。")
+
+            def normalized(value: str) -> str:
+                # The pinned view's title-binding normalizer ignores whitespace
+                # and parenthesized version labels when matching queue entries.
+                return re.sub(r"\s+|[\uff08(][^\uff08\uff09()]*[\uff09)]", "", value).casefold()
+
+            # An unbound mention often names the current song rather than one
+            # of the recommended cards. Prefer that exact queued recording.
+            matches = [
+                item
+                for item in controller.items(queue.queue_id, limit=queue.items)
+                if not self._ours(item)
+                and normalized(getattr(item.media_item, "name", None) or item.name)
+                == normalized(title)
+            ]
+            current = queue.current_item
+            chosen = next(
+                (
+                    item
+                    for item in matches
+                    if current and item.queue_item_id == current.queue_item_id
+                ),
+                matches[0] if len(matches) == 1 else None,
+            )
+            if chosen:
+                await controller.play_index(queue.queue_id, chosen.queue_item_id)
+                return
         try:
             async with asyncio.timeout(10):
                 if type(song_id) is int and 0 < song_id < 2**53:
-                    tracks = [track for _, track in await self._tracks(account, [song_id])]
+                    kind = data.get("song_type", 0)
+                    if type(kind) is not int or not 0 <= kind <= 255:
+                        raise MusicBuddyError("无效的歌曲类型。")
+                    resolved = (
+                        await self._tracks(account, [song_id], kind)
+                        if kind
+                        else await self._tracks(account, [song_id])
+                    )
+                    tracks = [track for _, track in resolved]
                 elif isinstance(title, str) and 0 < len(title.strip()) <= 150:
                     result = await account.search(title.strip(), [MediaType.TRACK], limit=8)
                     tracks = [
@@ -861,9 +1080,10 @@ class MusicBuddyProvider(PluginProvider):
             raise MusicBuddyError("查询歌曲超时。请重试。") from err
         if not tracks:
             raise MusicBuddyError("当前 QQ 音乐账号没有找到可用的对应曲目。")
+        if song_id is None and len({track.item_id for track in tracks}) > 1:
+            raise MusicBuddyError("找到多个同名版本。请在聊天中指定歌手后再点歌。")
         if not self._same_queue(queue):
             raise MusicBuddyError("播放器已切换。请重新点歌。")
-        controller = self.mass.player_queues
         for item in controller.items(queue.queue_id, limit=queue.items) if queue.items else ():
             if (
                 self._target({"user": user.user_id, "account": account.instance_id}, item)
@@ -922,7 +1142,14 @@ class MusicBuddyProvider(PluginProvider):
         return session
 
     async def _chat(
-        self, user: User, conversation: Conversation, data: dict[str, Any]
+        self,
+        user: User,
+        conversation: Conversation,
+        data: dict[str, Any],
+        *,
+        on_progress: ProgressCallback | None = None,
+        on_reply: Callable[[dict[str, Any]], None] | None = None,
+        turn: str | None = None,
     ) -> dict[str, Any]:
         message = data.get("message")
         if not isinstance(message, str) or not message.strip() or len(message) > 1000:
@@ -949,26 +1176,31 @@ class MusicBuddyProvider(PluginProvider):
         if selected:
             self._cancel_refill(selected.queue_id)
         session = prior.session_id if prior else self._last_session(user, account)
+        options: dict[str, Any] = {"limit": MAX_TRACKS, "scene": scene, "intent": intent}
+        if on_progress is not None:
+            options["on_progress"] = on_progress
         program = await build_client(account).chat(
-            None if data.get("new_session") is True else session,
-            message.strip(),
-            limit=MAX_TRACKS,
-            scene=scene,
-            intent=intent,
+            None if data.get("new_session") is True else session, message.strip(), **options
         )
         self._sessions.setdefault(user.user_id, {})[account.instance_id] = program.session_id
         self.mass.config.set(f"{self._settings_key}/sessions", self._sessions)
         conversation.account_id = account.instance_id
         conversation.program = program
-        conversation.turn = uuid4().hex
+        conversation.turn = turn or uuid4().hex
+        self._remember_messages(
+            user, account.instance_id, program, conversation.turn, data.get("client_key")
+        )
         result: dict[str, Any] = {
             "turn": conversation.turn,
             "reply": program.reply,
             "progress": program.progress,
             "thinking_ms": program.thinking_started_ms,
             "answer_ms": program.answer_started_ms,
-            "songs": [{"id": song.id, "title": song.title} for song in program.songs],
+            "songs": [song.public() for song in program.songs],
         }
+
+        if on_reply:
+            on_reply(result)
 
         if selected and self._enabled(user) and self._same_queue(selected):
             self._stations[selected.queue_id].update(
@@ -1005,6 +1237,54 @@ class MusicBuddyProvider(PluginProvider):
         if selected and self._same_queue(selected):
             self._observe(selected.queue_id)
         return result
+
+    async def _run_chat(
+        self, user: User, conversation: Conversation, data: dict[str, Any], run: ChatRun
+    ) -> None:
+        try:
+            with user_auth_context(user):
+                async with conversation.lock:
+                    run.finish(
+                        await self._chat(
+                            user,
+                            conversation,
+                            data,
+                            on_progress=run.progress,
+                            on_reply=run.answer,
+                            turn=run.turn,
+                        )
+                    )
+        except asyncio.CancelledError:
+            run.fail("回复已取消。")
+            raise
+        except (MusicBuddyError, MusicAssistantError, ClientError, TimeoutError, OSError) as err:
+            run.fail(str(err) or "音乐搭子暂时没有回应。")
+        except Exception:
+            self.logger.exception("MusicBuddy chat failed")
+            run.fail("音乐搭子回复失败。请重试。")
+
+    def _remember_messages(
+        self, user: User, account_id: str, program: Program, turn: str, client_key: object = None
+    ) -> None:
+        aliases = self._message_aliases.setdefault((user.user_id, account_id), {})
+        if program.assistant_message_id:
+            aliases[history_key(program.session_id, program.assistant_message_id)] = turn
+        if program.user_message_id and isinstance(client_key, str) and 0 < len(client_key) < 200:
+            aliases[history_key(program.session_id, program.user_message_id)] = client_key
+        while len(aliases) > 256:
+            aliases.pop(next(iter(aliases)))
+
+    def _publish_continuation(self, user: User, account_id: str, program: Program) -> None:
+        if not program.reply:
+            return
+        conversation = self._conversations.setdefault(user.user_id, Conversation())
+        if conversation.lock.locked():
+            return
+        conversation.account_id = account_id
+        conversation.program = program
+        conversation.turn = uuid4().hex
+        self._remember_messages(user, account_id, program, conversation.turn)
+        self._dialog_revisions.setdefault(user.user_id, {})[account_id] = conversation.turn
 
     def _valid_voice(self, voice: str, user: User) -> bool:
         return voice in DEFAULT_VOICES or any(
@@ -1333,6 +1613,7 @@ class MusicBuddyProvider(PluginProvider):
                         ids[track.item_id] = numeric_id
                         existing.add(track.item_id)
                 if not additions:
+                    self._publish_continuation(user, account.instance_id, program)
                     self.logger.info(
                         "MusicBuddy continuation returned no new playable songs; will retry"
                     )
@@ -1353,6 +1634,7 @@ class MusicBuddyProvider(PluginProvider):
                 )
                 self.mass.config.set(f"{self._settings_key}/sessions", self._sessions)
                 self.mass.config.set(f"{self._settings_key}/stations", self._stations)
+                self._publish_continuation(user, account.instance_id, program)
                 self.logger.info("MusicBuddy appended %d recommended songs", len(additions))
         except (ClientError, MusicAssistantError, MusicBuddyError, TimeoutError, OSError) as err:
             self.logger.warning(

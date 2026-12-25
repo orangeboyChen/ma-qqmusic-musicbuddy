@@ -109,7 +109,8 @@
     }
     @media (min-width: 721px) {
       #js_app .ai_radio_page { --ai-radio-classic-popup-top: 92px; }
-      #js_app .ai_radio_content { padding-top: 28px; }
+      #js_app .ai_radio_content { padding-top: 28px; padding-bottom: 0; }
+      #js_app .ai_radio_queue_list { padding-bottom: 12px; }
       #js_app .ai_radio_top_actions { top: 28px; }
       #js_app .ai_radio_companion_top_actions { margin-top: 28px; }
       #js_app .ai_radio_page:has(.ai_radio_location_card.is_unauthorized) .ai_radio_reason[aria-hidden="false"] {
@@ -297,7 +298,11 @@
       #js_app .ai_radio_queue_name { color: #191c1e; font-size: 15px; }
       #js_app .ai_radio_queue_artist { color: #757a7c; font-size: 14px; }
       #js_app .is_current :is(.ai_radio_queue_name, .ai_radio_queue_artist) { color: #00a470; }
-      #js_app :is(.ai_radio_queue_like, .ai_radio_queue_info img) { display: none; }
+      #js_app .ai_radio_queue_info { flex: 1; min-width: 0; width: auto; }
+      #js_app .ai_radio_queue_info img { display: none; }
+      #js_app .ai_radio_queue_like { display: flex; flex: none; width: 32px; height: 32px; margin: 0 0 0 10px; }
+      #js_app .ai_radio_queue_like_icon { width: 24px; height: 24px; }
+      #js_app .ai_radio_queue_like:not(.is_liked) .ai_radio_queue_like_icon { filter: brightness(0); opacity: .45; }
       #js_app .ai_radio_queue { display: none; }
       @media (prefers-reduced-motion: no-preference) {
         body[data-panel="queue"] #js_app .ai_radio_queue { animation: mb-up .22s ease-out; }

@@ -208,6 +208,38 @@ async def test_diary_empty_queue_and_existing_chat_song(rig):
     assert rig.queues.play_media.await_args.args[1].item_id == "99"
 
 
+async def test_unbound_chat_title_plays_current_recording_without_search(rig):
+    queue = rig.queues.get("speaker")
+    queue.current_item.media_item.name = "测试 曲目 A (Live)"
+    rig.account.search = AsyncMock()
+    await rig.provider._transport({"account_id": "qq-test", "title": "《测试曲目 A》"}, rig.user)
+    rig.queues.play_index.assert_awaited_once_with("speaker", queue.current_item.queue_item_id)
+    rig.account.search.assert_not_awaited()
+
+
+async def test_ambiguous_unbound_chat_title_does_not_play_first_search_hit(rig):
+    rig.account.search = AsyncMock(
+        return_value=SimpleNamespace(
+            tracks=[
+                SimpleNamespace(item_id="one", name="Paris", available=True),
+                SimpleNamespace(item_id="another", name="Paris", available=True),
+            ]
+        )
+    )
+    with pytest.raises(MusicBuddyError, match="同名版本"):
+        await rig.provider._transport({"account_id": "qq-test", "title": "Paris"}, rig.user)
+    rig.queues.play_media.assert_not_awaited()
+
+
+async def test_chat_selection_preserves_native_song_type(rig):
+    setup_songs(rig)
+    await rig.provider._transport(
+        {"account_id": "qq-test", "song_id": 42, "song_type": 1}, rig.user
+    )
+    assert rig.queues.play_media.await_args.args[1].item_id == "42"
+    assert rig.account._qq_song.query_song.await_args.args[0][0].song_type == 1
+
+
 @pytest.mark.parametrize("player_status", ["unmuted", "muted", "unknown", "missing"])
 @pytest.mark.parametrize("reopen", [False, True])
 @pytest.mark.parametrize("fail_first", [False, True])

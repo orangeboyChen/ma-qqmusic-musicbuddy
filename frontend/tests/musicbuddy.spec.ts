@@ -77,13 +77,13 @@ test("shows the original view with its queue, chat, voice and device location", 
   await expect(frame.getByRole("list", {name: "待播列表"}).getByText("测试曲目 B")).toBeVisible();
   const chatInput = frame.getByRole("textbox", {name: "聊天消息"});
   await chatInput.fill("桥接聊天");
-  const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat"));
+  const chatRequest = page.waitForRequest((entry) => entry.method() === "POST" && entry.url().endsWith("/chat/start"));
   await frame.getByRole("button", {name: "提交原版消息"}).click();
   const submitted: unknown = (await chatRequest).postDataJSON();
   expect(submitted).toMatchObject({account_id: "qq-test", message: "桥接聊天", new_session: true});
   await expect(frame.getByText("你好。说说今天想听的歌。")).toBeVisible();
   await expect(chatInput).toHaveValue("");
-  const secondMessage = page.waitForRequest((r) => r.url().endsWith("/chat"));
+  const secondMessage = page.waitForRequest((r) => r.url().endsWith("/chat/start"));
   await chatInput.fill("换个心情");
   await chatInput.press("Enter");
   expect((await secondMessage).postDataJSON()).toMatchObject({message: "换个心情"});
@@ -210,13 +210,13 @@ for (const width of [1440, 393]) {
     await input.press("Enter");
     await expect(original.getByText("你好。说说今天想听的歌。", {exact: true})).toBeVisible();
     const previousSession = await original.locator("#js_app").getAttribute("data-session");
-    const fresh = page.waitForRequest((r) => r.url().endsWith("/chat"));
+    const fresh = page.waitForRequest((r) => r.url().endsWith("/chat/start"));
     await original.getByRole("button", {name: "开启新对话", exact: true}).click();
     expect((await fresh).postDataJSON()).toMatchObject({new_session: true, message: "推荐歌曲", intent: "plan_today"});
     await expect(original.getByText("你好。说说今天想听的歌。", {exact: true})).toBeVisible();
     await expect(original.locator("#js_app")).not.toHaveAttribute("data-session", previousSession ?? "");
     const currentSession = await original.locator("#js_app").getAttribute("data-session");
-    const next = page.waitForRequest((r) => r.url().endsWith("/chat"));
+    const next = page.waitForRequest((r) => r.url().endsWith("/chat/start"));
     await input.fill("继续这个新对话");
     await input.press("Enter");
     expect((await next).postDataJSON()).toMatchObject({new_session: false, message: "继续这个新对话"});
@@ -232,7 +232,7 @@ test("scene selection persists and issues one new recommendation with the select
   page.on("request", request=>{if(request.method()==="POST" && request.url().endsWith("/scene"))scenes.push(request.postDataJSON());});
   await page.goto("/");
   const original=page.frameLocator("#original");
-  const chat=page.waitForRequest(r=>r.url().endsWith("/chat"));
+  const chat=page.waitForRequest(r=>r.url().endsWith("/chat/start"));
   await original.getByRole("button",{name:"工作场景",exact:true}).click();
   expect((await chat).postDataJSON()).toMatchObject({scene:"work",intent:"plan_today",new_session:true});
   await expect(original.locator("#js_app")).toHaveAttribute("data-scene","work");
@@ -296,7 +296,68 @@ test("location helper rejects external return addresses and reports denied permi
   await expect(page).toHaveURL(/\/musicbuddy\/location\//);
 });
 
+test("green links keep each message's ID and type instead of reusing a global title", async ({page}) => {
+  await originalFixture(page);
+  await page.goto("/");
+  const original = page.frameLocator("#original");
+  for (const [name, expected] of [
+    ["旧消息同名歌曲", {song_id: 77, song_type: 0}],
+    ["新消息同名歌曲", {song_id: 88, song_type: 1}],
+    ["无ID的当前歌曲", {song_id: null, title: "《测试曲目 A》"}],
+  ] as const) {
+    const request = page.waitForRequest(r => r.url().endsWith("/transport"));
+    await original.getByRole("button", {name, exact: true}).click();
+    expect((await request).postDataJSON()).toMatchObject(expected);
+  }
+});
+
+for (const width of [1440, 393]) {
+  test(`cover opens MA's selected player at width ${String(width)}`, async ({page, context}) => {
+    await originalFixture(page);
+    await page.setViewportSize({width, height: 852});
+    await page.goto("/in-app#/qqmusic-musicbuddy");
+    await page.frameLocator("#buddy").frameLocator("#original").getByRole("button", {name: "专辑封面"}).click();
+    await expect(page).toHaveURL(/\/in-app#\/qqmusic-musicbuddy\?player=speaker&showFullscreenPlayer=1$/);
+    expect(context.pages()).toHaveLength(1);
+  });
+}
+
+test("favorites load selected, persist a toggle, and roll back failed writes", async ({page}) => {
+  let liked = true, fail = false;
+  await page.route("**/favorites", async r => {
+    const body = r.request().postDataJSON() as {favorite?: boolean; songs: unknown[]};
+    if (typeof body.favorite === "boolean") {
+      if (fail) { await r.fulfill({status: 400, json: {error: "QQ 收藏更新失败"}, headers: {"Access-Control-Allow-Origin": "*"}}); return; }
+      liked = body.favorite;
+    }
+    await r.fulfill({json: {state: body.songs.map(() => liked)}, headers: {"Access-Control-Allow-Origin": "*"}});
+  });
+  await originalFixture(page);
+  await page.goto("/");
+  const heart = page.frameLocator("#original").getByRole("button", {name: "测试收藏"});
+  await expect(heart).toHaveAttribute("aria-pressed", "true");
+  await heart.click();
+  await expect(heart).toHaveAttribute("aria-pressed", "false");
+  await page.reload();
+  await expect(heart).toHaveAttribute("aria-pressed", "false");
+  fail = true;
+  await heart.click();
+  await expect(page.getByRole("status")).toContainText("QQ 收藏更新失败");
+  await expect(heart).toHaveAttribute("aria-pressed", "false");
+});
+
 const fixtureRuntime = `
+  const finishReply = async (service, reply) => {
+    let text = reply.data.respMsg.text, cursor = 0;
+    while (!reply.data.respMsg.isLastChunk) {
+      const [poll] = await service.request({module:'music.aiAssistant.AiAssistantCtrlCenter',method:'PollMessageChunk',param:{msgID:reply.data.respMsg.msgId,lastChunkIdx:cursor}});
+      if (poll.code !== 0) throw Error(poll.msg);
+      for(const chunk of poll.data.respMsg) { text += chunk.text; cursor = chunk.chunkIdx;
+        if(chunk.isLastChunk) return text; }
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    return text;
+  };
   const factories = {};
   const require = (id) => {
     const exports = {};
@@ -311,7 +372,7 @@ const fixtureRuntime = `
   }};
   require.e = async (id) => {
     if (id !== 24) return;
-    window.webpackJsonp.push([[24], {489: (_, exports) => { exports.q = {getUin: () => ""}; }, 491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports, viewRequire) => {
+    window.webpackJsonp.push([[24], {0: (_, exports) => { exports.createElement = (_, props) => props; }, 489: (_, exports) => { exports.q = {getUin: () => ""}; }, 491: (_, exports) => { exports.a = {}; }, 496: () => {}, 572: () => {}, 623: (_, exports, viewRequire) => {
       exports.default = (root) => {
         root.innerHTML = '<button>提交原版消息</button><button>选择晋一</button><button>查询北京天气</button><button>使用当前位置</button><button>播放当前曲目</button><ul aria-label="待播列表"></ul><p></p><output></output><aside></aside><div class="ai_radio_top_actions"></div><div class="ai_radio_player"><div class="ai_radio_track"><div>测试曲目</div><div class="ai_radio_controls"></div></div></div><section class="ai_radio_reason" aria-hidden="false">测试解说</section><div id="story"></div><button id="diary">日记点歌</button>';
         const [chat, voice, weather, location, play] = root.querySelectorAll('button');
@@ -324,6 +385,22 @@ const fixtureRuntime = `
         chat.replaceWith(form);
         form.append(input, chat);
         const native = require(572).a;
+        const facade = require(491).a;
+        const cover = document.createElement('button'); cover.textContent = '专辑封面';
+        cover.className = 'ai_radio_cover_button'; root.append(cover);
+        cover.onclick = () => facade.showSingleSongWindow({open:1});
+        const props = viewRequire(0).createElement('div',{onPlayDialogSong:()=>{throw Error('Song selection must not send another chat');}});
+        for(const [name, binding] of [
+          ['旧消息同名歌曲',{songTitle:'《同名歌曲》',queueItem:{songId:77,songType:0}}],
+          ['新消息同名歌曲',{songTitle:'《同名歌曲》',queueItem:{songId:88,songType:1}}],
+          ['无ID的当前歌曲',{songTitle:'《测试曲目 A》'}]
+        ]) {
+          const button=document.createElement('button');button.textContent=name;root.append(button);
+          button.onclick=()=>props.onPlayDialogSong(binding);
+        }
+        const heart = document.createElement('button');heart.textContent='测试收藏';root.append(heart);
+        facade.querySongsILikeState([{id:1,type:-1}],({data})=>{if(data)heart.setAttribute('aria-pressed',String(data.state[0]));});
+        heart.onclick=()=>native({cmd:'AIRadioUpdate',params:{cmd:5,songId:1,type:-1,favorite:heart.getAttribute('aria-pressed')!=='true'},callback:data=>heart.setAttribute('aria-pressed',String(data.favorite))});
         if (viewRequire(489).q.getUin()) {
           const service = new (require(496).a)();
           service.request({module:"music.modio.ModioCompanion", method:"GetCompanionStory"})
@@ -353,7 +430,7 @@ const fixtureRuntime = `
             method: 'AiAssist', param: {sessionID: "", userMsgText: "推荐歌曲", hintPayload: '{"intent":"plan_today"}'}});
           sessionID = reply.data.sessionID;
           root.dataset.session = sessionID;
-          root.querySelector('p').textContent = reply.data.respMsg.text;
+          root.querySelector('p').textContent = await finishReply(service, reply);
         };
         const sceneButton = document.createElement("button");
         sceneButton.textContent = "工作场景";
@@ -364,7 +441,7 @@ const fixtureRuntime = `
           const service = new (require(496).a)();
           const [reply] = await service.request({module:'music.aiAssistant.AiAssistantCtrlCenter',method:'AiAssist',param:{sessionID:"",userMsgText:"推荐歌曲",hintPayload:'{"scene_mode":"work","intent":"plan_today"}'}});
           sessionID=reply.data.sessionID;
-          root.querySelector('p').textContent=reply.data.respMsg.text;
+          root.querySelector('p').textContent=await finishReply(service, reply);
         }});
         form.onsubmit = async (event) => {
           event.preventDefault();
@@ -376,7 +453,7 @@ const fixtureRuntime = `
             method: 'AiAssist', param: {userMsgText: text, sessionID}});
           sessionID = reply.data.sessionID;
           root.dataset.session = sessionID;
-          root.querySelector('p').textContent = reply.data.respMsg.text;
+          root.querySelector('p').textContent = await finishReply(service, reply);
         };
         voice.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 2, timbre: 'timbre_jinyi'},
           callback: (result) => { root.querySelector('output').textContent = result.timbre; }});

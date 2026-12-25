@@ -13,12 +13,16 @@ const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("timbres"), id: z.int()}),
   z.object({
     action: z.literal("chat"), id: z.int(), text: z.string(), newSession: z.boolean(),
-    scene: z.string(), intent: z.string(),
+    scene: z.string(), intent: z.string(), clientKey: z.string(),
   }),
+  z.object({action: z.literal("poll"), id: z.int(), turn: z.string(), cursor: z.int()}),
+  z.object({action: z.literal("abort"), id: z.int(), turn: z.string()}),
+  z.object({action: z.literal("now-playing"), id: z.int()}),
+  z.object({action: z.literal("favorites"), id: z.int(), songs: z.array(z.object({id: z.int(), type: z.int()})), favorite: z.optional(z.boolean())}),
   z.object({action: z.literal("hints"), id: z.int(), turn: z.string()}),
   z.object({action: z.literal("voice"), id: z.int(), voice: z.nullable(z.string())}),
   z.object({action: z.literal("weather"), id: z.int(), city: z.string()}),
-  z.object({action: z.literal("transport"), id: z.int(), item: z.nullable(z.string()), seek: z.nullable(z.number()), songId: z.optional(z.int()), title: z.optional(z.string())}),
+  z.object({action: z.literal("transport"), id: z.int(), item: z.nullable(z.string()), seek: z.nullable(z.number()), songId: z.optional(z.int()), title: z.optional(z.string()), songType: z.optional(z.int())}),
   z.object({action: z.literal("companion"), id: z.int(), operation: z.enum(["config", "songs", "story"]), cursor: z.string()}),
 ]);
 
@@ -82,12 +86,36 @@ function deviceLocation(): Promise<Coordinates> {
 
 async function dispatch(message: z.output<typeof command>, select: HTMLSelectElement) {
   switch (message.action) {
+    case "favorites":
+      return api.favorites(message.songs, select.value, message.favorite);
+    case "now-playing": {
+      const {queue} = await api.load();
+      if (!queue.player_id) throw new Error("请先选择播放器。");
+      // MA's Default layout already handles these query parameters on desktop
+      // and phone. The isolated QQ frame never receives the parent DOM or URL.
+      const embedded = window.frameElement?.getAttribute("src")?.startsWith("/assets/musicbuddy/connected.html#");
+      const target = new URL(embedded ? window.parent.location.href : "/", window.location.origin);
+      const route = new URL(target.hash.startsWith("#/") ? target.hash.slice(1) : "/", target.origin);
+      route.searchParams.set("player", queue.player_id);
+      route.searchParams.set("showFullscreenPlayer", "1");
+      target.hash = route.pathname + route.search;
+      // Let the owning MA document follow its own link. Assigning the parent's
+      // Location from an iframe is blocked by the host frame's navigation sandbox.
+      const owner = embedded ? window.parent.document : document;
+      const link = owner.createElement("a");
+      link.href = target.href;
+      link.hidden = true;
+      owner.body.append(link);
+      link.click();
+      link.remove();
+      return {};
+    }
     case "state":
     case "player": {
-      const {queue, selected_voice, enabled, players, selected_player, weather_city, scene} = message.action === "player"
+      const {queue, selected_voice, enabled, players, selected_player, weather_city, scene, dialog_revisions} = message.action === "player"
         ? await api.selectPlayer(message.queueId) : await api.load();
       return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice,
-        players, selectedPlayer: selected_player, weatherCity: weather_city ?? "", scene: scene ?? "default"};
+        players, selectedPlayer: selected_player, weatherCity: weather_city ?? "", scene: scene ?? "default", dialogRevision: dialog_revisions?.[select.value] ?? ""};
     }
     case "enable":
       return api.enable(message.enabled, select.value);
@@ -100,8 +128,14 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
     case "chat": {
       const text = message.text.trim();
       if (!text || text.length > 1000 || !select.value) throw new Error("请选择已连接的 QQ 音乐账号并输入消息。");
-      return api.chat(text, select.value, message.newSession, message.scene, message.intent);
+      return api.chat(text, select.value, message.newSession, message.scene, message.intent, message.clientKey);
     }
+    case "poll": {
+      const data = await api.pollChat(message.turn, message.cursor);
+      return {...data, queue_error: data.result?.queue_error};
+    }
+    case "abort":
+      return api.abortChat(message.turn);
     case "hints":
       return api.hints(message.turn);
     case "voice":
@@ -113,7 +147,7 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
       return api.weather("", select.value, await deviceLocation());
     }
     case "transport":
-      return api.transport(message.item, message.seek, select.value, message.songId, message.title);
+      return api.transport(message.item, message.seek, select.value, message.songId, message.title, message.songType);
     case "companion":
       return api.companion(message.operation, message.cursor, select.value);
   }
@@ -161,7 +195,7 @@ async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field
           port1.postMessage({id, value});
         } catch (error) {
           const message = error instanceof Error ? error.message : "暂时无法完成请求。";
-          if (result.data.action !== "hints" && (result.data.action !== "companion" || result.data.operation !== "config")) report(message);
+          if (!["hints", "poll", "abort"].includes(result.data.action) && (result.data.action !== "companion" || result.data.operation !== "config")) report(message);
           port1.postMessage({id, error: message});
         }
       };

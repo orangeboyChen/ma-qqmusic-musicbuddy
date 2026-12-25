@@ -51,7 +51,10 @@ async def playing(monkeypatch):
                     Song(200, "Duplicate"),
                     Song(201, "Another"),
                 ),
-                "",
+                "已补充接下来要听的歌。",
+                ("正在挑选下一段歌曲",),
+                "continue-user",
+                "continue-assistant",
             )
         )
     )
@@ -89,6 +92,8 @@ async def test_low_watermark_refills_once_without_page_or_voice(playing):
     playing.queues.play_index.assert_not_awaited()
     assert playing.station["songs"]["new-1"] == 200
     assert playing.station["songs"]["mid-2"] == 102
+    assert p._conversations["alice"].program.reply == "已补充接下来要听的歌。"
+    assert p._dialog_revisions["alice"]["qq-test"] == p._conversations["alice"].turn
     assert not p._refilling
     p._observe("speaker")
     assert playing.buddy.continue_program.await_count == 1
@@ -149,6 +154,7 @@ async def test_inflight_result_cannot_modify_changed_queue(playing, change):
     release.set()
     await asyncio.gather(task, return_exceptions=True)
     playing.queues.play_media.assert_not_awaited()
+    assert not p._dialog_revisions
 
 
 async def test_failed_and_empty_continuations_are_throttled_and_retryable(playing):
