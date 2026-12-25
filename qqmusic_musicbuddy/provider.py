@@ -325,8 +325,6 @@ class MusicBuddyProvider(PluginProvider):
                 key=CONF_CHAT_MESSAGE,
                 type=ConfigEntryType.STRING,
                 format="multiline",
-                action="musicbuddy_send",
-                action_label="Send",
                 default_value="",
                 required=False,
             ),
@@ -356,8 +354,21 @@ class MusicBuddyProvider(PluginProvider):
         )
         if f"values/{CONF_CONSOLE}" in changed_keys:
             self.mass.signal_event(EventType.PROVIDERS_UPDATED, data=self.mass.providers)
+        message = (
+            config.get_value(CONF_CHAT_MESSAGE)
+            if f"values/{CONF_CHAT_MESSAGE}" in changed_keys
+            else None
+        )
+        if isinstance(message, str) and message.strip():
+            # MA persists options before calling us. Consume this one-shot value
+            # before awaiting QQ, so retrying a failed Save is still a change.
+            # MA keeps the unsaved form draft when we report a failure.
+            self._update_config_value(CONF_CHAT_MESSAGE, "")
+            config.values[CONF_CHAT_MESSAGE].value = ""
         user = get_current_user()
         if user is None:
+            if isinstance(message, str) and message.strip():
+                raise MusicAssistantError("请先登录 MA。")
             return
         if changed_keys.intersection({f"values/{CONF_VOICE}", f"values/{CONF_TIMBRE}"}):
             voice = str(config.get_value(CONF_TIMBRE) or "timbre_luming")
@@ -382,37 +393,11 @@ class MusicBuddyProvider(PluginProvider):
                 self._toggle(user, {"account_id": account.instance_id, "enabled": True})
             else:
                 self._save_pending(user.user_id)
-
-    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...] | None:
-        """Send only an explicit button click, including its unsaved input."""
-        name, separator, payload = action.partition(":")
-        if name != "musicbuddy_send":
-            return await super().handle_config_action(action)
-        user = get_current_user()
-        if user is None:
-            raise MusicAssistantError("请先登录 MA。")
-        message = self.config.get_value(CONF_CHAT_MESSAGE)
-        if separator:
-            try:
-                if len(payload) > 8192:
-                    raise ValueError
-                data = json.loads(payload)
-                if not isinstance(data, dict):
-                    raise ValueError
-                message = data.get("message")
-            except ValueError as err:
-                raise MusicAssistantError("消息格式无效。") from err
-        if not isinstance(message, str) or not message.strip() or len(message) > 1000:
-            raise MusicAssistantError("请输入 1 到 1000 个字符。")
-        await self._settings_chat(user, message)
-        entry = next(
-            entry for entry in await self.get_config_entries() if entry.key == CONF_CHAT_MESSAGE
-        )
-        entry.value = ""
-        return (entry,)
+        if isinstance(message, str) and message.strip():
+            await self._settings_chat(user, message)
 
     async def _settings_chat(self, user: User, message: str) -> None:
-        """Use the existing chat path without saving unrelated settings."""
+        """Send a saved message through the existing chat and playback path."""
         accounts = self._accounts(user)
         if not accounts:
             raise MusicAssistantError("请先连接 QQ 音乐账号。")
@@ -438,8 +423,6 @@ class MusicBuddyProvider(PluginProvider):
                 raise MusicAssistantError(str(err)) from err
             if error := result.get("queue_error"):
                 raise MusicAssistantError(error)
-            self._update_config_value(CONF_CHAT_MESSAGE, "")
-            self.config.values[CONF_CHAT_MESSAGE].value = ""
 
     def _save_pending(self, owner: str | None) -> None:
         self._pending = owner

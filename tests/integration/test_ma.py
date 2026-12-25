@@ -92,13 +92,41 @@ async def test_community_provider_boot(tmp_path):
             ) as chat,
         ):
             await buddy.update_config(message_config, {"values/chat_message"})
-            chat.assert_not_awaited()
-            await buddy.handle_config_action("musicbuddy_send")
             chat.assert_awaited_once()
             assert buddy.config.get_value("chat_message") == ""
             assert (
                 mass.config.get_raw_provider_config_value(buddy.instance_id, "chat_message") == ""
             )
+            # Exercise the real save controller too: MA must not treat the retry
+            # of an identical failed message as an unchanged settings save.
+            from music_assistant_models.errors import MusicAssistantError
+
+            original_get_provider = mass.get_provider
+
+            def get_provider(instance_id, *args, **kwargs):
+                if instance_id == buddy.instance_id:
+                    return buddy
+                return original_get_provider(instance_id, *args, **kwargs)
+
+            with (
+                patch.object(mass, "get_provider", side_effect=get_provider),
+                patch.object(buddy, "available", True),
+            ):
+                chat.reset_mock()
+                chat.side_effect = [MusicAssistantError("Synthetic failure"), {"reply": "Retried"}]
+                with pytest.raises(MusicAssistantError, match="Synthetic failure"):
+                    await mass.config.save_provider_config(
+                        buddy.domain, {"chat_message": "Retry same text"}, buddy.instance_id
+                    )
+                assert (
+                    mass.config.get_raw_provider_config_value(buddy.instance_id, "chat_message")
+                    == ""
+                )
+                saved = await mass.config.save_provider_config(
+                    buddy.domain, {"chat_message": "Retry same text"}, buddy.instance_id
+                )
+                assert chat.await_count == 2
+                assert saved.get_value("chat_message") == ""
         try:
             await buddy.loaded_in_mass()
             helper_response = await buddy._location_page(

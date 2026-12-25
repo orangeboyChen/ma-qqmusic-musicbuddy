@@ -80,12 +80,11 @@ jobs:
         working-directory: ma-frontend
         run: |
           git apply ../integrations/ma-frontend.patch
-          git apply ../integrations/ma-settings-action.patch
           mkdir -p public/assets/musicbuddy
           cp ../qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} public/assets/musicbuddy/
           pnpm install --frozen-lockfile
           pnpm exec vue-tsc --noEmit
-          pnpm exec vitest run src/helpers/provider_pages.test.ts tests/components/navigation tests/composables/useConfigAction.test.ts tests/views/ConfigEntryField.test.ts
+          pnpm exec vitest run src/helpers/provider_pages.test.ts tests/components/navigation
 
   catalog:
     strategy:
