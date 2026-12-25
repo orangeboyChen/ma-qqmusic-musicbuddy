@@ -74,6 +74,7 @@ QUEUE_SYNC_BACKOFF = 0.5
 # Mac QMRadioManager allows continuation when count - playIndex <= 4.
 REFILL_REMAINING = 4
 REFILL_RETRY_SECONDS = 60
+NARRATION_RETRY_INTERVAL = 1.0
 DEFAULT_NARRATION_HOSTS = "qq.com,gtimg.cn,gtimg.com,qpic.cn"
 DEFAULT_VOICES = {
     "timbre_luming": "鹿鸣",
@@ -218,7 +219,7 @@ class MusicBuddyProvider(PluginProvider):
         self._refilling: dict[str, asyncio.Task[None]] = {}
         self._refill_retry: dict[str, float] = {}
         self._closing = False
-        self._mix_starting: set[str] = set()
+        self._mix_starting: dict[str, asyncio.Task[None] | None] = {}
         self._mixer: StreamMixer | None = None
         self._row_ids: dict[str, int] = {}
         self._row_sequence = 0
@@ -1648,20 +1649,28 @@ class MusicBuddyProvider(PluginProvider):
         self, queue_id: str, station: dict[str, Any], target: QueueItem, voice: str
     ) -> None:
         """Mix QQ's speech into the music PCM before MA encodes it for the player."""
+        session = station["session"]
+
+        def current() -> bool:
+            owner = self._speaking.get(queue_id)
+            return owner is asyncio.current_task() and self._external_current(
+                station, target, session, voice
+            )
+
         try:
             async with asyncio.timeout(25):
-                session = station["session"]
                 client, song_id = await self._context(station, target)
-                if not self._external_current(station, target, session, voice):
+                if not current():
                     return
-                narration = await client.narration(session, song_id, voice)
-                if not self._external_current(station, target, session, voice):
-                    return
-                if narration.text:
-                    self._descriptions[queue_id] = target.queue_item_id, narration.text
-                if not narration.urls:
-                    self.logger.info("MusicBuddy narration has no ready audio; will retry")
-                    return
+                while True:
+                    narration = await client.narration(session, song_id, voice)
+                    if not current():
+                        return
+                    if narration.text:
+                        self._descriptions[queue_id] = target.queue_item_id, narration.text
+                    if narration.urls:
+                        break
+                    await asyncio.sleep(NARRATION_RETRY_INTERVAL)
                 if not all(_allowed_voice_url(url, self._hosts()) for url in narration.urls):
                     self.logger.warning("MusicBuddy narration URL is outside configured domains")
                     return
@@ -1681,12 +1690,17 @@ class MusicBuddyProvider(PluginProvider):
             user = await self.mass.webserver.auth.get_user(station["user"])
             if not self._can_control(user, queue_id):
                 raise MusicBuddyError("Player access revoked")
+            if not current():
+                return
             if self._mixer is None:
                 raise MusicBuddyError("MusicBuddy stream mixer is not loaded")
             # A stream opened before the plugin was installed has no tap. Reopen the
             # same queue item at its current time to attach it without replacing metadata.
-            if not await self._mixer.wait_active(queue_id, 3):
-                self._mix_starting.add(queue_id)
+            active = await self._mixer.wait_active(queue_id, 3, target.queue_item_id)
+            if not current():
+                return
+            if not active:
+                self._mix_starting[queue_id] = asyncio.current_task()
                 try:
                     with user_auth_context(user):
                         await controller.play_index(
@@ -1694,17 +1708,22 @@ class MusicBuddyProvider(PluginProvider):
                             target.queue_item_id,
                             seek_position=max(0, queue.corrected_elapsed_time),
                         )
-                    async with asyncio.timeout(15):
-                        while not self._mixer.active.get(queue_id):
-                            await asyncio.sleep(0.1)
+                    if not await self._mixer.wait_active(queue_id, 15, target.queue_item_id):
+                        raise MusicBuddyError("Current music stream did not become available")
                 finally:
-                    self._mix_starting.discard(queue_id)
+                    if self._mix_starting.get(queue_id) is asyncio.current_task():
+                        self._mix_starting.pop(queue_id, None)
+            if not current():
+                return
             await self._mixer.play(queue_id, target.queue_item_id, pcm)
+            if not current():
+                return
             self._last_spoken[queue_id] = target.queue_item_id, voice
             self._speech_retry.pop(queue_id, None)
             self.logger.info("MusicBuddy narration mixed into the music stream")
         except NoNarrationMatch as err:
-            self._speech_retry[queue_id] = monotonic() + 300
+            if self._speaking.get(queue_id) is asyncio.current_task():
+                self._speech_retry[queue_id] = monotonic() + 300
             self.logger.info("MusicBuddy skipped external narration: %s", err)
         except (
             ClientError,

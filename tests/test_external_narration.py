@@ -166,18 +166,16 @@ async def test_slow_match_is_discarded_after_playback_or_settings_change(externa
     p._mixer.play.assert_not_awaited()
 
 
-async def test_qq_generation_can_retry_without_repeating_search_or_preparation(external):
+async def test_qq_generation_retries_without_a_new_queue_event(external, monkeypatch):
     p = external.provider
+    monkeypatch.setattr(external.module, "NARRATION_RETRY_INTERVAL", 0)
     external.buddy.narration.side_effect = [
         Narration("Preparing", (), 0),
         Narration("Ready", ("https://media.qq.com/existing.mp3",), 100),
     ]
     p._observe("speaker")
     await p._speaking["speaker"]
-    assert "speaker" not in p._last_spoken
-    p._speech_retry["speaker"] = 0
-    p._observe("speaker")
-    await p._speaking["speaker"]
+    assert p._last_spoken["speaker"] == (external.original.queue_item_id, "timbre_luming")
     assert external.buddy.narration.await_count == 2
     external.account.search.assert_awaited_once()
     external.buddy.prepare_song.assert_awaited_once()
@@ -197,3 +195,93 @@ async def test_unload_cancels_shared_matching_jobs(external):
     await started.wait()
     await p.unload()
     assert not p._match_tasks and not p._intro_tasks
+
+
+async def test_thirty_quick_skips_narrate_only_the_final_track(external):
+    p = external.provider
+    p._context = AsyncMock(return_value=(external.buddy, 2000))
+    ready = asyncio.Event()
+    entered = asyncio.Queue()
+
+    async def narration(*_):
+        entered.put_nowait(True)
+        await ready.wait()
+        return external.buddy.narration.return_value
+
+    external.buddy.narration.side_effect = narration
+    tasks = []
+    for index in range(30):
+        item = deepcopy(external.original)
+        item.queue_item_id = f"rapid-track-{index}"
+        external.queue.current_item = item
+        p._observe("speaker")
+        tasks.append(p._speaking["speaker"])
+        await asyncio.wait_for(entered.get(), 1)
+    ready.set()
+    await tasks[-1]
+    await asyncio.gather(*tasks[:-1], return_exceptions=True)
+    assert all(task.cancelled() for task in tasks[:-1])
+    p._mixer.play.assert_awaited_once_with("speaker", "rapid-track-29", bytes(480))
+    assert p._last_spoken["speaker"] == ("rapid-track-29", "timbre_luming")
+    external.queues.play_index.assert_not_awaited()
+
+
+async def test_stale_stream_wait_cannot_reopen_old_track(external):
+    p = external.provider
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_active(*_):
+        if not started.is_set():
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return False
+        return True
+
+    p._mixer.wait_active.side_effect = wait_active
+    p._observe("speaker")
+    old = p._speaking["speaker"]
+    await started.wait()
+    item = deepcopy(external.original)
+    item.queue_item_id = "new-track"
+    external.queue.current_item = item
+    p._observe("speaker")
+    latest = p._speaking["speaker"]
+    await latest
+    release.set()
+    await old
+    external.queues.play_index.assert_not_awaited()
+    p._mixer.play.assert_awaited_once_with("speaker", "new-track", bytes(480))
+    assert p._last_spoken["speaker"][0] == "new-track"
+
+
+async def test_late_old_match_failure_cannot_throttle_latest_track(external):
+    p = external.provider
+    entered, release = asyncio.Event(), asyncio.Event()
+    current_context = p._context
+
+    async def context(station, target):
+        if target.queue_item_id == external.original.queue_item_id:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            raise external.module.NoNarrationMatch("Stale unmatched track")
+        return await current_context(station, target)
+
+    p._context = context
+    p._observe("speaker")
+    old = p._speaking["speaker"]
+    await entered.wait()
+    item = deepcopy(external.original)
+    item.queue_item_id = "final-track"
+    external.queue.current_item = item
+    p._observe("speaker")
+    await p._speaking["speaker"]
+    release.set()
+    await old
+    assert "speaker" not in p._speech_retry
+    assert p._last_spoken["speaker"][0] == "final-track"
