@@ -1,4 +1,5 @@
 import {mountPhoneControls} from "./mobile";
+import {fitEmbeddedView} from "./embedded";
 import * as z from "zod/mini";
 
 import {api, type Coordinates} from "./api";
@@ -7,6 +8,7 @@ const command = z.discriminatedUnion("action", [
   z.object({action: z.literal("state"), id: z.int()}),
   z.object({action: z.literal("player"), id: z.int(), queueId: z.string()}),
   z.object({action: z.literal("enable"), id: z.int(), enabled: z.boolean()}),
+  z.object({action: z.literal("scene"), id: z.int(), scene: z.string()}),
   z.object({action: z.literal("history"), id: z.int()}),
   z.object({action: z.literal("timbres"), id: z.int()}),
   z.object({
@@ -82,13 +84,15 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
   switch (message.action) {
     case "state":
     case "player": {
-      const {queue, selected_voice, enabled, players, selected_player, weather_city} = message.action === "player"
+      const {queue, selected_voice, enabled, players, selected_player, weather_city, scene} = message.action === "player"
         ? await api.selectPlayer(message.queueId) : await api.load();
       return {queue, accountKey: select.value, enabled: enabled ?? false, selectedVoice: selected_voice,
-        players, selectedPlayer: selected_player, weatherCity: weather_city ?? ""};
+        players, selectedPlayer: selected_player, weatherCity: weather_city ?? "", scene: scene ?? "default"};
     }
     case "enable":
       return api.enable(message.enabled, select.value);
+    case "scene":
+      return api.setScene(message.scene);
     case "history":
       return api.history(select.value);
     case "timbres":
@@ -116,6 +120,7 @@ async function dispatch(message: z.output<typeof command>, select: HTMLSelectEle
 }
 
 async function mount(frame: HTMLIFrameElement, account: HTMLSelectElement, field: HTMLElement, status: HTMLElement) {
+  fitEmbeddedView();
   function report(message: string) {
     status.textContent = message;
     status.hidden = !message;

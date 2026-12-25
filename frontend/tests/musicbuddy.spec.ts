@@ -13,6 +13,7 @@ async function originalFixture(page: Page) {
 
 test.beforeEach(async ({request}) => {
   expect((await request.post("/provider_page/local-preview/reset", {data: {}})).ok()).toBeTruthy();
+  expect((await request.post("/provider_page/local-preview/scene", {data: {scene: "default"}})).ok()).toBeTruthy();
   expect((await request.post("/fixture/weather-city", {data: {city: ""}})).ok()).toBeTruthy();
   expect((await request.post("/provider_page/local-preview/player", {data: {queue_id: "speaker"}})).ok()).toBeTruthy();
   expect((await request.post("/provider_page/local-preview/enabled", {data: {account_id: "qq-test", enabled: true}})).ok()).toBeTruthy();
@@ -225,6 +226,63 @@ for (const width of [1440, 393]) {
   });
 }
 
+test("scene selection persists and issues one new recommendation with the selected scene", async ({page}) => {
+  await originalFixture(page);
+  const scenes: unknown[]=[];
+  page.on("request", request=>{if(request.method()==="POST" && request.url().endsWith("/scene"))scenes.push(request.postDataJSON());});
+  await page.goto("/");
+  const original=page.frameLocator("#original");
+  const chat=page.waitForRequest(r=>r.url().endsWith("/chat"));
+  await original.getByRole("button",{name:"工作场景",exact:true}).click();
+  expect((await chat).postDataJSON()).toMatchObject({scene:"work",intent:"plan_today",new_session:true});
+  await expect(original.locator("#js_app")).toHaveAttribute("data-scene","work");
+  expect(scenes).toEqual([{scene:"work"}]);
+  await page.reload();
+  await expect(original.locator("#js_app")).toHaveAttribute("data-scene","work");
+});
+
+for (const width of [320, 393]) {
+  test(`short mobile view separates narration, device and playback at ${String(width)}`, async ({page}) => {
+    await originalFixture(page);
+    await page.setViewportSize({width, height: 450});
+    await page.goto("/");
+    const original = page.frameLocator("#original");
+    await expect(original.locator(".ai_radio_reason")).toBeVisible();
+    const reason = await original.locator(".ai_radio_reason").boundingBox();
+    const device = await original.locator("#mb-player-selector").boundingBox();
+    const player = await original.locator(".ai_radio_player").boundingBox();
+    if (!reason || !device || !player) throw new Error("Expected visible mobile controls");
+    expect(reason.y + reason.height + 8).toBeLessThanOrEqual(device.y);
+    expect(device.y + device.height + 6).toBeLessThanOrEqual(player.y);
+    expect(Math.abs(reason.x - device.x)).toBeLessThan(1);
+    expect(Math.abs(device.x - player.x)).toBeLessThan(1);
+  });
+}
+
+test("embedded view reserves the measured MA dock without extra list scrolling space", async ({page}) => {
+  await originalFixture(page);
+  await page.setViewportSize({width: 393, height: 852});
+  await page.route("**/layout-fixture", route => route.fulfill({contentType: "text/html", body: `
+    <style>
+      :root {--bottom-bars-height:170px;--mobile-dock-rim:4px;--mobile-page-clearance:240px}
+      body {margin:0}
+      .content-section {box-sizing:border-box;height:100dvh;padding-bottom:240px}
+      iframe {height:100%;width:100%;border:0}
+    </style>
+    <div class="content-section content-section--mobile"><iframe id="buddy"
+      src="/assets/musicbuddy/connected.html#/provider_page/local-preview/"
+      sandbox="allow-scripts allow-same-origin"></iframe></div>
+    <div id="unrelated" class="content-section content-section--mobile"></div>
+  `}));
+  await page.goto("/layout-fixture");
+  await expect(page.locator("#buddy")).toHaveClass("mb-in-app-frame");
+  await expect(page.locator(".content-section").first()).toHaveCSS("padding-bottom", "174px");
+  await expect(page.locator("#buddy")).toHaveCSS("height", "678px");
+  await expect(page.locator("#unrelated")).toHaveCSS("padding-bottom", "240px");
+  await page.evaluate(() => { document.documentElement.style.setProperty("--bottom-bars-height", "210px"); });
+  await expect(page.locator("#buddy")).toHaveCSS("height", "638px");
+});
+
 test("location helper rejects external return addresses and reports denied permission", async ({page}) => {
   await page.goto("/musicbuddy/location/#return=" + encodeURIComponent("https://example.com/"));
   await expect(page.getByRole("button", {name: "允许浏览器获取位置"})).toBeDisabled();
@@ -276,7 +334,8 @@ const fixtureRuntime = `
           };
         }
         require(491).a.onAIRadioUpdate(() => {});
-        native({cmd: 'AIRadioUpdate', params: {cmd: 3}, callback: ({songList}) => {
+        native({cmd: 'AIRadioUpdate', params: {cmd: 3}, callback: ({songList,setting}) => {
+          root.dataset.scene = setting.currentSceneId;
           play.onclick = () => native({cmd: 'AIRadioUpdate', params: {cmd: 1, songId: songList[0].id, type: songList[0].type}});
           for (const song of songList) {
             const row = document.createElement('li');
@@ -296,6 +355,17 @@ const fixtureRuntime = `
           root.dataset.session = sessionID;
           root.querySelector('p').textContent = reply.data.respMsg.text;
         };
+        const sceneButton = document.createElement("button");
+        sceneButton.textContent = "工作场景";
+        root.querySelector(".ai_radio_top_actions").append(sceneButton);
+        sceneButton.onclick = () => native({cmd:"AIRadioUpdate", params:{cmd:2,setting:{currentSceneId:"work"}}, callback:async ({setting})=>{
+          root.dataset.scene = setting.currentSceneId;
+          native({cmd:"AIRadioUpdate",params:{cmd:2,scene:{scene_mode:"work"}}});
+          const service = new (require(496).a)();
+          const [reply] = await service.request({module:'music.aiAssistant.AiAssistantCtrlCenter',method:'AiAssist',param:{sessionID:"",userMsgText:"推荐歌曲",hintPayload:'{"scene_mode":"work","intent":"plan_today"}'}});
+          sessionID=reply.data.sessionID;
+          root.querySelector('p').textContent=reply.data.respMsg.text;
+        }});
         form.onsubmit = async (event) => {
           event.preventDefault();
           if (event.submitter !== chat || !input.value.trim()) return;

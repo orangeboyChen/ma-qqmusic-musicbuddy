@@ -37,7 +37,7 @@ from qqmusic_api.core.exceptions import CgiApiException, GlobalApiError, HTTPErr
 from qqmusic_api.core.request import CgiRequest
 from qqmusic_api.modules.song import SongQueryInfo
 
-from .client import MAX_TRACKS, MusicBuddy, MusicBuddyError, Program
+from .client import MAX_TRACKS, SCENES, MusicBuddy, MusicBuddyError, Program
 from .matching import TrackIdentity, choose_match
 from .stream_mix import StreamMixer
 from .weather import city_weather, location_weather
@@ -53,6 +53,7 @@ CONF_CONSOLE = "web_console"
 CONF_VOICE = "voice_enabled"
 CONF_TIMBRE = "timbre"
 CONF_WEATHER_CITY = "weather_city"
+CONF_CHAT_MESSAGE = "chat_message"
 CONF_NARRATION_HOSTS = "narration_hosts"
 # QQ Music for Mac 11.12.0 encodes cv as major * 10000 + minor * 100 + patch.
 MAC_CHAT_COMM = {"ct": 6, "cv": 111200, "platform": "wk_v17"}
@@ -174,6 +175,9 @@ class MusicBuddyProvider(PluginProvider):
         )
         self._sessions: dict[str, dict[str, str]] = dict(
             self.mass.config.get(f"{self._settings_key}/sessions", {})
+        )
+        self._scenes: dict[str, str] = dict(
+            self.mass.config.get(f"{self._settings_key}/scenes", {})
         )
         self._stations: dict[str, dict[str, Any]] = dict(
             self.mass.config.get(f"{self._settings_key}/stations", {})
@@ -318,6 +322,15 @@ class MusicBuddyProvider(PluginProvider):
                 default_value=True,
             ),
             ConfigEntry(
+                key=CONF_CHAT_MESSAGE,
+                type=ConfigEntryType.STRING,
+                format="multiline",
+                action="musicbuddy_send",
+                action_label="Send",
+                default_value="",
+                required=False,
+            ),
+            ConfigEntry(
                 key=CONF_WEATHER_CITY,
                 type=ConfigEntryType.STRING,
                 default_value="",
@@ -369,6 +382,64 @@ class MusicBuddyProvider(PluginProvider):
                 self._toggle(user, {"account_id": account.instance_id, "enabled": True})
             else:
                 self._save_pending(user.user_id)
+
+    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...] | None:
+        """Send only an explicit button click, including its unsaved input."""
+        name, separator, payload = action.partition(":")
+        if name != "musicbuddy_send":
+            return await super().handle_config_action(action)
+        user = get_current_user()
+        if user is None:
+            raise MusicAssistantError("请先登录 MA。")
+        message = self.config.get_value(CONF_CHAT_MESSAGE)
+        if separator:
+            try:
+                if len(payload) > 8192:
+                    raise ValueError
+                data = json.loads(payload)
+                if not isinstance(data, dict):
+                    raise ValueError
+                message = data.get("message")
+            except ValueError as err:
+                raise MusicAssistantError("消息格式无效。") from err
+        if not isinstance(message, str) or not message.strip() or len(message) > 1000:
+            raise MusicAssistantError("请输入 1 到 1000 个字符。")
+        await self._settings_chat(user, message)
+        entry = next(
+            entry for entry in await self.get_config_entries() if entry.key == CONF_CHAT_MESSAGE
+        )
+        entry.value = ""
+        return (entry,)
+
+    async def _settings_chat(self, user: User, message: str) -> None:
+        """Use the existing chat path without saving unrelated settings."""
+        accounts = self._accounts(user)
+        if not accounts:
+            raise MusicAssistantError("请先连接 QQ 音乐账号。")
+        queue = self._active_queue()
+        station = self._stations.get(queue.queue_id, {}) if queue else {}
+        account = next(
+            (account for account in accounts if account.instance_id == station.get("account")),
+            accounts[0],
+        )
+        conversation = self._conversations.setdefault(user.user_id, Conversation())
+        async with conversation.lock:
+            try:
+                result = await self._chat(
+                    user,
+                    conversation,
+                    {
+                        "account_id": account.instance_id,
+                        "message": message,
+                        "sync_queue": True,
+                    },
+                )
+            except MusicBuddyError as err:
+                raise MusicAssistantError(str(err)) from err
+            if error := result.get("queue_error"):
+                raise MusicAssistantError(error)
+            self._update_config_value(CONF_CHAT_MESSAGE, "")
+            self.config.values[CONF_CHAT_MESSAGE].value = ""
 
     def _save_pending(self, owner: str | None) -> None:
         self._pending = owner
@@ -510,6 +581,7 @@ class MusicBuddyProvider(PluginProvider):
                 for queue in self._visible_queues(user)
             ],
             "weather_city": self._weather_city(),
+            "scene": self._scenes.get(user.user_id, "default"),
             "selected_player": selected.queue_id
             if selected
             else self._queue_selections.get(user.user_id),
@@ -546,6 +618,7 @@ class MusicBuddyProvider(PluginProvider):
                         "voice",
                         "companion",
                         "enabled",
+                        "scene",
                         "reset",
                         "hints",
                     }
@@ -603,6 +676,7 @@ class MusicBuddyProvider(PluginProvider):
             "hints",
             "history",
             "enabled",
+            "scene",
             "reset",
             "voice",
             "weather",
@@ -633,6 +707,20 @@ class MusicBuddyProvider(PluginProvider):
                 return await _json_response({"enabled": self._toggle(user, data)})
             except MusicBuddyError as err:
                 return await _json_response({"error": str(err)}, status=400)
+
+        if path == "scene":
+            scene = data.get("scene")
+            if not isinstance(scene, str) or scene not in {*SCENES, "default"}:
+                return await _json_response({"error": "场景无效。"}, status=400)
+            self._scenes[user.user_id] = scene
+            self.mass.config.set(f"{self._settings_key}/scenes", self._scenes)
+            if queue := self._active_queue():
+                station = self._stations.get(queue.queue_id)
+                if station and station["user"] == user.user_id:
+                    self._cancel_refill(queue.queue_id)
+                    station["scene"] = "" if scene == "default" else scene
+                    self.mass.config.set(f"{self._settings_key}/stations", self._stations)
+            return await _json_response({"scene": scene})
 
         if path == "timbres":
             account = self._account(user, data.get("account_id"))
@@ -864,7 +952,9 @@ class MusicBuddyProvider(PluginProvider):
             else None
         )
 
-        scene = data.get("scene", "")
+        scene = data.get("scene", self._scenes.get(user.user_id, ""))
+        if scene == "default":
+            scene = ""
         intent = data.get("intent", "")
         if not isinstance(scene, str) or not isinstance(intent, str):
             raise MusicBuddyError("Invalid chat context")

@@ -4,9 +4,10 @@ import {playerPicker} from "./players";
 import {bindPhoneView} from "./mobile";
 import type {PlayerChoice, PlayerSnapshot, Weather} from "./api";
 
-type FrameState = {weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type FrameState = {scene: string; weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
 type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
 type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
+  {action: "scene"; scene: string} |
   {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
   {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string} |
@@ -25,6 +26,7 @@ type QQWindow = Window & {
   SPD: {init: () => void; timing: Record<string, number>};
   __renderMode__: number;
   __ssrFirstPageData__: string;
+  __musicbuddyScene: string;
 };
 
 const qq = window as unknown as QQWindow;
@@ -113,7 +115,8 @@ function chatContext(hint: unknown, fallback: string) {
 }
 
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
-  let scene = "";
+  let scene = state.scene === "default" ? "" : state.scene;
+  let sceneWrite = Promise.resolve();
   let viewSession = "ma-musicbuddy";
   const knownTitles = new Set<string>();
   function normalize(title: string) {
@@ -166,6 +169,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           throw new Error("No background message");
         }
         if (!state.enabled) return {code: -1, msg: "请先打开右上角的音乐搭子。"};
+        await sceneWrite;
         const result = await send<Reply>({
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
           ...context,
@@ -246,6 +250,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const {tracks, current_id, playing} = state.queue;
     const index = tracks.findIndex((track) => track.id === current_id);
     document.body.style.setProperty("--mb-artist", JSON.stringify(tracks[index]?.artist ?? ""));
+    document.body.style.setProperty("--mb-title", JSON.stringify(tracks[index]?.title ?? ""));
     const cover = tracks[index]?.cover;
     const currentCover = coverUrl(cover ?? "");
     document.body.style.setProperty("--current-cover", currentCover ? `url(${JSON.stringify(currentCover)})` : "none");
@@ -284,7 +289,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       if (refreshing || document.hidden) return;
       refreshing = true;
       const started = revision;
-      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity}) => {
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity, scene: selectedScene}) => {
         if (started !== revision) return;
         state.weatherCity = weatherCity;
         state.players = players;
@@ -297,15 +302,18 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
           document.dispatchEvent(new Event("musicbuddy:enabled"));
         }
         const voiceChanged = selectedVoice !== state.selectedVoice;
+        const sceneChanged = selectedScene !== state.scene;
+        state.scene = selectedScene;
+        scene = selectedScene === "default" ? "" : selectedScene;
         state.selectedVoice = selectedVoice;
         const {elapsed: previousTime, ...previous} = state.queue;
         const {elapsed, ...current} = queue;
-        const unchanged = !voiceChanged && JSON.stringify(previous) === JSON.stringify(current);
+        const unchanged = !voiceChanged && !sceneChanged && JSON.stringify(previous) === JSON.stringify(current);
         adopt(queue);
         if (unchanged && (queue.playing || elapsed === previousTime)) return;
         const update = {
           ...playerState(),
-          ...(voiceChanged ? {timbre: selectedVoice ?? "", setting: settings(selectedVoice)} : {}),
+          ...(voiceChanged || sceneChanged ? {timbre: selectedVoice ?? "", setting: settings(selectedVoice)} : {}),
         };
         for (const callback of listeners) callback(update);
       }).catch(() => {}).finally(() => { refreshing = false; });
@@ -325,6 +333,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
   function settings(voice: string | null) {
     return {
       currentSkinId: "builtin-yuanbao",
+      currentSceneId: state.scene,
       [state.accountKey + "_voice_enabled"]: voice ? 1 : 0,
       [state.accountKey + "_timbre"]: voice ?? "",
     };
@@ -364,9 +373,36 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
 
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
-    if (params.cmd === 2 && params.scene && typeof params.scene === "object" && "scene_mode" in params.scene) {
-      const mode = params.scene.scene_mode;
-      if (typeof mode === "string") scene = mode;
+    const selectedScene = params.scene && typeof params.scene === "object" && "scene_mode" in params.scene
+      ? params.scene.scene_mode
+      : params.setting && typeof params.setting === "object" && "currentSceneId" in params.setting
+        ? params.setting.currentSceneId : undefined;
+    if (params.cmd === 2 && typeof selectedScene === "string" && typeof params.timbre !== "string") {
+      const chosen = selectedScene || "default";
+      if (!["default", "work", "relax", "sleep", "exercise", "travel"].includes(chosen)) return;
+      if (chosen === state.scene) {
+        queueMicrotask(() => callback?.({setting: settings(state.selectedVoice)}));
+        return;
+      }
+      const previous = state.scene;
+      revision++;
+      state.scene = chosen;
+      scene = chosen === "default" ? "" : chosen;
+      sceneWrite = sceneWrite.catch(() => {}).then(async () => {
+        try {
+          await send({action: "scene", scene: chosen});
+          callback?.({setting: settings(state.selectedVoice)});
+        } catch (error) {
+          if (state.scene === chosen) {
+            state.scene = previous;
+            scene = previous === "default" ? "" : previous;
+          }
+          callback?.({setting: settings(state.selectedVoice)});
+          throw error;
+        }
+      });
+      void sceneWrite.catch(() => {});
+      return;
     }
     if (params.cmd === 3) {
       queueMicrotask(() => callback?.({
@@ -403,6 +439,7 @@ async function mount(root: HTMLElement) {
   bindPhoneView();
   const send = client(await connect());
   const state = await send<FrameState>({action: "state"});
+  qq.__musicbuddyScene = state.scene;
   const bridge = adapters(send, state);
   const refreshChat = bindChatAvailability(root, () => state.enabled);
   document.addEventListener("musicbuddy:enabled", refreshChat);

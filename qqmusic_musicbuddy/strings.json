@@ -28,6 +28,11 @@
     "weather_city": {
       "label": "Weather city",
       "description": "Enter a city such as Shenzhen to fetch weather without browser location permission. Leave blank to use browser location or choose a city in the page."
+    },
+    "chat_message": {
+      "label": "Message to MusicBuddy",
+      "description": "Enter a message and press Send beside the input. Successful messages are cleared; failed messages remain. Saving settings never sends chat. The inline button requires the bundled MA frontend patch.",
+      "action_label": "Send"
     }
   }
 }

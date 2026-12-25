@@ -43,6 +43,17 @@ def render_frame(storage: Path) -> str:
         if name.endswith(".css"):
             styles.append("<style>" + content + "</style>")
         elif name.endswith(".js"):
+            if name.startswith("ai_radio.chunk."):
+                # This pinned view initializes and resets its scene to "default".
+                # Seed both paths from the isolated bridge, keeping QQ's own scene
+                # picker and new-dialog handler intact.
+                content = content.replace(
+                    'useState)("default")',
+                    'useState)(window.__musicbuddyScene||"default")',
+                ).replace(
+                    'ce.current=!1,x("default")',
+                    'ce.current=!1,x(window.__musicbuddyScene||"default")',
+                )
             target = bootstrap if name.endswith((".bundle.js", ".min.js")) else modules
             target.append(content)
     # The adapter replaces the host callbacks between the runtime and view modules.

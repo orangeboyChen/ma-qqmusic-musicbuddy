@@ -1,0 +1,172 @@
+diff --git a/src/composables/useConfigAction.ts b/src/composables/useConfigAction.ts
+index d2a4f9c..d944d2a 100644
+--- a/src/composables/useConfigAction.ts
++++ b/src/composables/useConfigAction.ts
+@@ -54,8 +54,13 @@ export function useConfigAction<T extends Config>({
+   ) {
+     loading.value = true;
+     try {
+-      const response = await invokeAction(action);
+       const provider = answeredBy?.(action);
++      const buddyMessage =
++        provider === "qqmusic_musicbuddy" && action === "musicbuddy_send";
++      const requestAction = buddyMessage
++        ? action + ":" + JSON.stringify({ message: _values.chat_message ?? "" })
++        : action;
++      const response = await invokeAction(requestAction);
+       if (!Array.isArray(response)) {
+         // A result only reports the outcome of the action: it never carries
+         // values, so the form is left untouched.
+@@ -78,8 +83,18 @@ export function useConfigAction<T extends Config>({
+         if (!refused) toast.success($t("settings.action_completed"));
+         return;
+       }
+-      config.value!.values = mergeActionEntries(config.value!.values, entries);
+-      if (immediateApply) {
++      const merged = mergeActionEntries(config.value!.values, entries);
++      const drafts = Object.fromEntries(
++        Object.entries(config.value!.values).map(([key, entry]) => [
++          key,
++          {
++            ...entry,
++            value: Object.hasOwn(_values, key) ? _values[key] : entry.value,
++          },
++        ]),
++      );
++      config.value!.values = buddyMessage ? { ...drafts, ...merged } : merged;
++      if (immediateApply && !buddyMessage) {
+         const rawValues: Record<string, ConfigValueType> = {};
+         for (const entry of Object.values(config.value!.values)) {
+           if (entry.value !== undefined) {
+diff --git a/src/views/settings/ConfigEntryField.vue b/src/views/settings/ConfigEntryField.vue
+index dc1dcef..1f27b0a 100644
+--- a/src/views/settings/ConfigEntryField.vue
++++ b/src/views/settings/ConfigEntryField.vue
+@@ -182,17 +182,27 @@
+       @blur="validation.touch"
+     />
+ 
+-    <TextAreaField
+-      v-else-if="kind === 'text_area'"
+-      :label="displayLabel"
+-      :value="confEntry.value"
+-      :placeholder="confEntry.default_value?.toString()"
+-      :disabled="isFieldDisabled"
+-      :required="confEntry.required"
+-      :error="validation.error.value"
+-      @update:value="onUpdateValue($event)"
+-      @blur="validation.touch"
+-    />
++    <div v-else-if="kind === 'text_area'" class="flex min-w-0 items-end gap-2">
++      <TextAreaField
++        class="min-w-0 flex-1"
++        :label="displayLabel"
++        :value="confEntry.value"
++        :placeholder="confEntry.default_value?.toString()"
++        :disabled="isFieldDisabled"
++        :required="confEntry.required"
++        :error="validation.error.value"
++        @update:value="onUpdateValue($event)"
++        @blur="validation.touch"
++      />
++      <Button
++        v-if="confEntry.action"
++        type="button"
++        class="mb-1 shrink-0"
++        :disabled="isFieldDisabled || !String(confEntry.value ?? '').trim()"
++        @click="onAction"
++        >{{ displayActionLabel }}</Button
++      >
++    </div>
+ 
+     <TextField
+       v-else
+diff --git a/tests/composables/useConfigAction.test.ts b/tests/composables/useConfigAction.test.ts
+index 0162d87..3413144 100644
+--- a/tests/composables/useConfigAction.test.ts
++++ b/tests/composables/useConfigAction.test.ts
+@@ -45,6 +45,44 @@ beforeEach(() => {
+ });
+ 
+ describe("useConfigAction", () => {
++  it("sends only the unsaved MusicBuddy message and preserves other edits", async () => {
++    const { config, invokeAction, saveValues, onAction } = setup(
++      () => "qqmusic_musicbuddy",
++    );
++    config.value!.values.chat_message = entry({
++      key: "chat_message",
++      value: "Draft",
++    });
++    invokeAction.mockResolvedValueOnce([
++      entry({ key: "chat_message", value: "" }),
++    ]);
++    await onAction(
++      "musicbuddy_send",
++      { chat_message: 'Play "a song"\nnext', existing: "Unsaved" },
++      false,
++    );
++    expect(invokeAction).toHaveBeenCalledWith(
++      "musicbuddy_send:" + JSON.stringify({ message: 'Play "a song"\nnext' }),
++    );
++    expect(saveValues).not.toHaveBeenCalled();
++    expect(config.value!.values.chat_message.value).toBe("");
++    expect(config.value!.values.existing.value).toBe("Unsaved");
++  });
++
++  it("keeps a failed MusicBuddy draft without saving it", async () => {
++    const { config, invokeAction, saveValues, onAction } = setup(
++      () => "qqmusic_musicbuddy",
++    );
++    config.value!.values.chat_message = entry({
++      key: "chat_message",
++      value: "Keep me",
++    });
++    invokeAction.mockRejectedValueOnce(new Error("Unavailable"));
++    await onAction("musicbuddy_send", { chat_message: "Keep me" }, false);
++    expect(config.value!.values.chat_message.value).toBe("Keep me");
++    expect(saveValues).not.toHaveBeenCalled();
++  });
++
+   it("shows a toast and leaves the form untouched when an action returns no entries", async () => {
+     const { config, loading, invokeAction, saveValues, onAction } = setup();
+     invokeAction.mockResolvedValueOnce([]);
+diff --git a/tests/views/ConfigEntryField.test.ts b/tests/views/ConfigEntryField.test.ts
+index 66fd552..8946be4 100644
+--- a/tests/views/ConfigEntryField.test.ts
++++ b/tests/views/ConfigEntryField.test.ts
+@@ -750,6 +750,35 @@ describe("ConfigEntryField fixed reason", () => {
+   });
+ });
+ 
++describe("multiline action input", () => {
++  it("keeps editable text and puts an explicit non-submit send button beside it", async () => {
++    const wrapper = mount(ConfigEntryField, {
++      props: {
++        confEntry: entry({
++          key: "chat_message",
++          type: ConfigEntryType.STRING,
++          format: "multiline",
++          action: "musicbuddy_send",
++          action_label: "发送",
++          value: "Draft",
++        }),
++        disabled: false,
++        showPasswordValues: false,
++      },
++      global: { plugins: [vuetify] },
++    });
++    expect(wrapper.get("textarea").attributes("readonly")).toBeUndefined();
++    const send = wrapper
++      .findAll("button")
++      .find((button) => button.text() === "发送")!;
++    expect(send.attributes("type")).toBe("button");
++    await send.trigger("click");
++    expect(wrapper.emitted("action")).toHaveLength(1);
++    expect(wrapper.emitted("update:value")).toBeUndefined();
++    wrapper.unmount();
++  });
++});
++
+ function entry(
+   overrides: Partial<InjectedConfigEntry> & {
+     key: string;

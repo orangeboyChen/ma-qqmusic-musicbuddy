@@ -48,6 +48,10 @@ docker run --rm --name musicbuddy-ma-test \
 
 手机上左滑进入聊天，右滑返回，点击列表图标从底部展开待播列表。HTTPS 定位需要浏览器权限：MA 强制隔离的插件页会先进入本地定位授权页，点击授权并允许浏览器定位后返回原版界面。只有本地授权页在顶层运行，QQ 原版界面仍处于沙箱中。拒绝权限后可以返回天气面板手动选城市。应用内版本由可信外层页面申请权限。
 
+插件设置中提供消息输入框。使用配套前端补丁后，点击输入框右侧「发送」即可提交，成功清空、失败保留；保存其他设置不会发送聊天。该按钮需要重新构建 MA 前端，单独更新插件不能改变原生设置控件。
+
+场景按 MA 用户保存。选择不同场景时沿用原版的新对话推荐流程，刷新恢复场景不会额外发起聊天。
+
 ## 可选的应用内侧栏
 
 MA 官方前端默认在新标签页打开插件。使用 [前端补丁](integrations/ma-frontend.patch) 后，同源直连的 MA 会在 `/#/qqmusic-musicbuddy` 显示搭子，保留导航和播放器。远程连接和 Ingress 仍按 MA 默认方式打开。补丁适配 [MA 前端 2.17.412](https://github.com/music-assistant/frontend/tree/2.17.412)。在插件仓库根目录用 Bash 或 Zsh 执行以下命令，再将构建生成的 `music_assistant_frontend` 目录部署到测试服务器。
@@ -55,6 +59,7 @@ MA 官方前端默认在新标签页打开插件。使用 [前端补丁](integra
 ```sh
 git clone --depth 1 --branch 2.17.412 https://github.com/music-assistant/frontend.git ../ma-frontend
 git -C ../ma-frontend apply "$PWD/integrations/ma-frontend.patch"
+git -C ../ma-frontend apply "$PWD/integrations/ma-settings-action.patch"
 mkdir -p ../ma-frontend/public/assets/musicbuddy
 cp qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} ../ma-frontend/public/assets/musicbuddy/
 cd ../ma-frontend

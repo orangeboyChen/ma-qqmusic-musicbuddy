@@ -97,7 +97,8 @@
       .mod_popup_box { box-sizing: border-box; width: 100%; }
       .mod_popup_box .mod_popup { min-width: 0; width: 100%; }
       #mb-player-selector { display: inline-flex; position: fixed; left: var(--edge); right: auto;
-        bottom: calc(var(--dock) + 70px); z-index: 10; margin: 0; max-width: calc(100vw - 48px);
+        bottom: calc(var(--dock) + 64px); z-index: 10; margin: 0;
+        box-sizing: border-box; height: 32px; max-width: calc(100vw - 2 * var(--edge));
         border-color: #ffffff33; background: #17171b80; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
       body:not([data-panel="player"]) #mb-player-selector { display: none; }
       #mb-players { position: fixed; inset: auto 0 0; width: 100%; max-width: none; max-height: min(75dvh, 620px);
@@ -131,7 +132,11 @@
         min-width: 0; max-width: none; min-height: 0; width: 100vw; height: 100dvh;
         padding: 0; margin: 0; display: block; transform: none; background: none;
       }
-      #js_app .ai_radio_overview { display: contents; }
+      #js_app .ai_radio_overview {
+        position: fixed; inset: max(80px, 13vh) var(--edge) auto;
+        display: flex; align-items: flex-end; justify-content: flex-start; gap: 8px;
+        width: auto; height: auto; min-height: 0; margin: 0; padding: 0; transform: none;
+      }
       #js_app .ai_radio_top_actions {
         position: fixed; inset: max(16px, env(safe-area-inset-top)) var(--edge) auto;
         display: flex; gap: 6px; width: auto; justify-content: flex-end;
@@ -169,12 +174,21 @@
       #js_app .ai_radio_top_action_label { display: none; }
       #js_app .ai_radio_top_action { padding: 0 10px; height: 36px; font-size: 12px; }
       #js_app .ai_radio_clock {
-        position: fixed; inset: max(80px, 13vh) var(--edge) auto; width: auto;
-        text-shadow: 0 2px 16px #0005;
+        position: static; inset: auto; width: auto;
+        height: auto; flex: none; margin: 0; padding: 0; transform: none; align-self: auto;
+        display: grid; grid-template-columns: max-content; gap: 5px;
+        text-shadow: 0 2px 16px #0005; max-width: calc(100vw - 2 * var(--edge));
       }
       #js_app .ai_radio_clock_time { font-size: 38px; line-height: 1.18; }
-      #js_app .ai_radio_clock_meta { font-size: 14px; }
-      #js_app .ai_radio_weather { width: 48px; height: 48px; }
+      #js_app .ai_radio_clock_meta {
+        grid-row: 2; display: flex; align-items: center; gap: 10px;
+        min-height: 28px; font-size: 14px; align-self: center;
+      }
+      #js_app .ai_radio_clock_date { font-size: 18px; line-height: 28px; }
+      #js_app .ai_radio_weather {
+        position: static; flex: none; align-self: flex-end;
+        width: 28px; height: 28px; margin: 0; transform: none;
+      }
       #js_app .ai_radio_settings_popover {
         position: fixed; inset: 68px var(--edge) auto; width: auto; max-height: 75dvh; overflow: auto;
         background: #242322f2; transform: none;
@@ -187,8 +201,9 @@
         max-width: 94vw; max-height: 75dvh; overflow: auto;
       }
       body[data-panel="player"] #js_app .ai_radio_reason[aria-hidden="false"] {
-        position: fixed; inset: auto var(--edge) calc(var(--dock) + 80px);
-        display: block; box-sizing: border-box; width: auto; min-height: 52px; max-height: 30dvh;
+        position: fixed; inset: auto var(--edge) calc(var(--dock) + 110px);
+        display: block; box-sizing: border-box; width: auto; min-height: 44px;
+        max-height: max(44px, min(28dvh, calc(100dvh - 270px)));
         margin: 0; padding: 14px 15px; border: var(--hairline); border-radius: 15px;
         background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
         transform: none; overflow-y: auto; overscroll-behavior: contain;
@@ -213,9 +228,12 @@
       }
       #js_app .ai_radio_player {
         inset: auto calc(var(--edge) + 66px) var(--dock) var(--edge);
-        width: auto; min-height: 0; padding: 8px 42px 8px 9px;
+        width: auto; min-height: 0; padding: 8px 48px 8px 9px;
       }
       #js_app .ai_radio_player > div { display: contents; }
+      #js_app .ai_radio_player > .ai_radio_track {
+        display: flex; height: 40px; min-height: 0; max-height: 40px;
+      }
       #js_app .ai_radio_song_content { margin-left: 9px; }
       #js_app .ai_radio_track {
         display: flex; align-items: center; gap: 9px; width: 100%; min-width: 0;
@@ -234,11 +252,26 @@
         text-overflow: ellipsis; line-height: 20px; margin: 0; display: block;
       }
       #js_app .ai_radio_track p { font-size: 12px; color: #fffb; }
+      #js_app .ai_radio_track > .ai_radio_song_content {
+        display: flex; flex-direction: column; justify-content: center; gap: 0;
+        height: 40px; min-height: 0; max-height: 40px; padding: 0;
+      }
+      #js_app .ai_radio_track > :first-child::after { line-height: 16px; }
+      #js_app .ai_radio_track h1 { font-size: 0; line-height: 0; height: 20px; min-height: 20px; flex: none; }
+      #js_app .ai_radio_track h1::before {
+        content: var(--mb-title, ""); display: block; overflow: hidden;
+        white-space: nowrap; text-overflow: ellipsis; font-size: 14px; line-height: 20px;
+      }
       #js_app :is(.ai_radio_cover_button, .ai_radio_cover, .ai_radio_empty_cover) {
         width: 36px; height: 36px; border-radius: 50%; flex: none;
       }
       #js_app .ai_radio_controls { position: static; display: flex; justify-content: center; width: 36px; height: 40px; margin: 0; flex: none; }
-      #js_app .ai_radio_play { margin: 0; position: relative; width: 36px; height: 40px; }
+      #js_app .ai_radio_play {
+        box-sizing: border-box; margin: 0; padding: 0; border: 0;
+        position: relative; display: grid; place-items: center; width: 36px; height: 40px;
+      }
+      #js_app .ai_radio_play .ai_radio_control_icon { width: 24px; height: 24px; object-fit: contain; }
+      #js_app .ai_radio_top_action img { width: 20px; height: 20px; object-fit: contain; }
       #js_app .ai_radio_companion_story_dialog.is_classic {
         position: fixed; inset: auto var(--edge) var(--dock); display: none; height: min(70dvh, 680px);
         width: auto; min-width: 0; min-height: 0; margin: 0; padding: 16px;
@@ -246,7 +279,7 @@
         backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
       }
       body[data-panel="chat"] #js_app .ai_radio_companion_story_dialog.is_classic { display: flex; }
-      body[data-panel="chat"] :is(#js_app .ai_radio_player, #js_app .ai_radio_clock) { display: none; }
+      body[data-panel="chat"] :is(#js_app .ai_radio_player, #js_app .ai_radio_overview) { display: none; }
       #js_app .ai_radio_companion_story_dialog_background { display: none; }
       #js_app .ai_radio_dialog_input input { font-size: 16px; }
       body[data-panel="queue"] #js_app .ai_radio_queue {

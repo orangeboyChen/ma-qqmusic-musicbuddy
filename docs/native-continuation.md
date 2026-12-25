@@ -21,3 +21,7 @@ The pinned original view's `startNewDialog` shows its own QQ confirmation popup,
 The ARM64 business dispatcher `aiRadioDispatchWebCmd:` at `0x1001baeb0` reads `sessionId`, applies it through `setRadio:sessionId:` at `0x1001bb0b4`, and returns `currentAIRadioSessionId` in its state response (`0x1001bb574`, `0x1001bbb24`). `aiRadioNoticeWebWithRefreshConversation` at `0x1001be404` also pushes a refresh command to the view. The MA bridge therefore keeps a new opaque view session for each successful new dialog, instead of returning the same constant for every dialog. Real QQ session identifiers remain on the server.
 
 Local browser verification uses the actual pinned view with synthetic responses, including confirming and cancelling its popup on desktop and mobile. It does not establish the behavior of a particular remote browser or QQ account.
+
+## Scene selection
+
+The original view persists `setting.currentSceneId`, sends `AIRadioUpdate` command 2 with `scene.scene_mode`, and calls `startNewDialog` with that context only when the selected scene differs. Native `aiRadioDispatchWebCmd:` forwards the `scene` dictionary to `setAiRadioScene:` at `0x1001bb2ac`; that setter is at `0x100639a04`, with its getter at `0x100639b98`. The MA adapter stores the user's selection and returns `currentSceneId` in subsequent native settings reads. It waits for the preference write before forwarding the original `plan_today` request and does not manufacture an additional recommendation on refresh.

@@ -35,8 +35,11 @@ The view uses classic mode, without companion role switching.
 | Spoken introductions | Mixes commentary into the music stream on the server. |
 | Weather city | Enter a fixed city to use its weather without browser location permission. Leave blank to use browser location or the page’s city picker. |
 | Voice | Choose a voice here or in the original view’s 设置 panel. |
+| Message to MusicBuddy | With the bundled frontend patch, enter text and click Send beside the input. Success clears it; failure keeps it. Saving settings never sends chat. |
 | Web console | On by default. Disabling it rejects page requests. Background commentary can continue. |
 | Narration domains | Advanced allowlist of QQ narration hosts. |
+
+Scene selection is remembered per MA user. Choosing a different scene uses the original new-conversation recommendation flow with that scene; restoring a saved selection does not send an extra chat turn.
 
 Try asking for a recommendation. A returned playlist replaces the queue and immediately starts its first track, preserving recommendation order. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
 
@@ -57,6 +60,7 @@ The standard MA client opens provider pages in a separate tab. The [optional fro
 ```sh
 git clone --depth 1 --branch 2.17.412 https://github.com/music-assistant/frontend.git ../ma-frontend
 git -C ../ma-frontend apply "$PWD/integrations/ma-frontend.patch"
+git -C ../ma-frontend apply "$PWD/integrations/ma-settings-action.patch"
 mkdir -p ../ma-frontend/public/assets/musicbuddy
 cp qqmusic_musicbuddy/web/{connected.html,bridge-host.js,ZOD-LICENSE} ../ma-frontend/public/assets/musicbuddy/
 cd ../ma-frontend

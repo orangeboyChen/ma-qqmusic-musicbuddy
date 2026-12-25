@@ -51,6 +51,7 @@ async def test_community_provider_boot(tmp_path):
             "timbre",
             "voice_enabled",
             "weather_city",
+            "chat_message",
         }
         await buddy.handle_async_init()
         weather_config = ProviderConfig.parse(
@@ -64,6 +65,40 @@ async def test_community_provider_boot(tmp_path):
         )
         await buddy.update_config(weather_config, {"values/weather_city"})
         assert buddy._weather_city() == "深圳"
+        # Exercise MA's real settings persistence, including clearing a submitted field.
+        from unittest.mock import AsyncMock
+
+        auth_module = importlib.import_module(
+            "music_assistant.controllers.webserver.helpers.auth_middleware"
+        )
+        settings_user = User(user_id="settings-test", username="settings", role=UserRole.ADMIN)
+        message_config = ProviderConfig.parse(
+            entries,
+            {
+                "type": "plugin",
+                "domain": manifest.domain,
+                "instance_id": buddy.instance_id,
+                "values": {"chat_message": "Synthetic settings message"},
+            },
+        )
+        mass.config.set(f"providers/{buddy.instance_id}", message_config.to_raw())
+        with (
+            auth_module.user_auth_context(settings_user),
+            patch.object(
+                buddy, "_accounts", return_value=[type("Source", (), {"instance_id": "qq-test"})()]
+            ),
+            patch.object(
+                buddy, "_chat", new=AsyncMock(return_value={"reply": "Synthetic response"})
+            ) as chat,
+        ):
+            await buddy.update_config(message_config, {"values/chat_message"})
+            chat.assert_not_awaited()
+            await buddy.handle_config_action("musicbuddy_send")
+            chat.assert_awaited_once()
+            assert buddy.config.get_value("chat_message") == ""
+            assert (
+                mass.config.get_raw_provider_config_value(buddy.instance_id, "chat_message") == ""
+            )
         try:
             await buddy.loaded_in_mass()
             helper_response = await buddy._location_page(
