@@ -117,19 +117,19 @@ async def test_two_consumers_receive_the_same_clip():
     assert not mixer.pending
 
 
-async def test_closed_stream_releases_pending_speech_without_changing_other_item():
+async def test_closing_attached_stream_reports_interrupted_narration():
     fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=1000, channels=1)
     mixer = StreamMixer(None, Mock())
+    mixer._convert = AsyncMock(return_value=bytes(200))
 
     async def source():
         yield bytes(200)
         yield bytes(200)
 
-    stream = mixer.mix("queue", "next-song", fmt, source())
+    stream = mixer.mix("queue", "current-song", fmt, source())
     await anext(stream)
     play = asyncio.create_task(mixer.play("queue", "current-song", bytes(100)))
-    await asyncio.sleep(0)
-    assert await anext(stream) == bytes(200)
+    await wait_pending(mixer)
     await stream.aclose()
     with pytest.raises(MusicAssistantError, match="ended"):
         await play
@@ -204,3 +204,71 @@ async def test_slow_speech_conversion_never_stalls_the_music_producer():
     await speech
     await stream.aclose()
     assert not mixer.preparing and not mixer.formats
+
+
+async def test_old_track_stream_closing_cannot_finish_new_tracks_narration():
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=1000, channels=1)
+    music = _pack(np.full(400, 0.4), fmt)
+    mixer = StreamMixer(None, Mock())
+    mixer._convert = AsyncMock(return_value=_pack(np.full(100, 0.2), fmt))
+
+    async def source():
+        for _ in range(4):
+            yield music
+
+    old = mixer.mix("queue", "old-song", fmt, source())
+    new = mixer.mix("queue", "new-song", fmt, source())
+    await anext(old)
+    speaking = asyncio.create_task(mixer.play("queue", "new-song", bytes(100)))
+    try:
+        await wait_pending(mixer)
+        await old.aclose()
+        await asyncio.sleep(0)
+        assert not speaking.done(), "Closing the old track discarded the new narration"
+        assert await anext(new) == music  # conversion starts without blocking music
+        await asyncio.sleep(0)
+        assert await anext(new) != music
+        await anext(new)
+        await speaking
+    finally:
+        speaking.cancel()
+        await asyncio.gather(speaking, return_exceptions=True)
+        await old.aclose()
+        await new.aclose()
+
+
+async def test_replaced_flow_session_cannot_receive_or_cancel_latest_narration():
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=1000, channels=1)
+    music = _pack(np.full(400, 0.4), fmt)
+    queue_data = SimpleNamespace(session_id="old-session")
+    queues = SimpleNamespace(queue_data_or_none=lambda _: queue_data)
+    mixer = StreamMixer(SimpleNamespace(mass=SimpleNamespace(player_queues=queues)), Mock())
+    mixer._convert = AsyncMock(return_value=_pack(np.full(100, 0.2), fmt))
+
+    async def source():
+        for _ in range(5):
+            yield music
+
+    old = mixer.mix("queue", None, fmt, source(), "old-session")
+    new = mixer.mix("queue", None, fmt, source(), "new-session")
+    await anext(old)
+    queue_data.session_id = "new-session"
+    assert not await mixer.wait_active("queue", 0.001, "last-song")
+    speaking = asyncio.create_task(mixer.play("queue", "last-song", bytes(100)))
+    try:
+        await wait_pending(mixer)
+        assert await anext(old) == music
+        await old.aclose()
+        await asyncio.sleep(0)
+        assert not speaking.done()
+        assert await anext(new) == music
+        assert await mixer.wait_active("queue", 0.01, "last-song")
+        await asyncio.sleep(0)
+        assert await anext(new) != music
+        await anext(new)
+        await speaking
+    finally:
+        speaking.cancel()
+        await asyncio.gather(speaking, return_exceptions=True)
+        await old.aclose()
+        await new.aclose()

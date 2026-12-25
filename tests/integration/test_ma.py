@@ -246,5 +246,53 @@ async def test_community_provider_boot(tmp_path):
                     await stream.aclose()
                     assert not buddy._mixer.active
 
+                # A manual skip starts a new flow session before the old HTTP
+                # consumer has finished closing. Only the new one gets speech.
+                from types import SimpleNamespace
+
+                flow = SimpleNamespace(session_id="old-flow")
+
+                async def slow_source(**kwargs):
+                    for _ in range(500):
+                        await asyncio.sleep(0.01)
+                        yield music
+
+                with (
+                    patch.object(
+                        mass.streams.audio, "get_queue_flow_stream", side_effect=slow_source
+                    ),
+                    patch.object(mass.player_queues, "queue_data_or_none", return_value=flow),
+                ):
+                    old_stream = mass.streams._flow_audio_input(queue, None, fmt, False, "old-flow")
+                    await anext(old_stream)
+                    flow.session_id = "latest-flow"
+                    assert not await buddy._mixer.wait_active("speaker", 0.01, "latest-song")
+                    speaking = asyncio.create_task(
+                        buddy._mixer.play("speaker", "latest-song", bytes(4800))
+                    )
+                    latest_stream = mass.streams._flow_audio_input(
+                        queue, None, fmt, False, "latest-flow"
+                    )
+                    try:
+                        async with asyncio.timeout(10):
+                            while not buddy._mixer.pending:
+                                await asyncio.sleep(0.01)
+                            assert await anext(old_stream) == music
+                            await old_stream.aclose()
+                            await asyncio.sleep(0)
+                            assert not speaking.done()
+                            while True:
+                                output = await anext(latest_stream)
+                                if output != music:
+                                    break
+                            assert _samples(output, fmt)[-1] == pytest.approx(0.1, abs=0.0001)
+                            await anext(latest_stream)
+                            await speaking
+                    finally:
+                        speaking.cancel()
+                        await asyncio.gather(speaking, return_exceptions=True)
+                        await old_stream.aclose()
+                        await latest_stream.aclose()
+
         finally:
             await buddy.unload()

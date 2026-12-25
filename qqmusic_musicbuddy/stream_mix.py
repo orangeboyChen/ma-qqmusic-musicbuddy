@@ -25,6 +25,7 @@ def format_key(fmt: AudioFormat) -> FormatKey:
 class Speech:
     item_id: str
     pcm: bytes
+    session_id: str | None = None
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     consumed: bool = False
     receivers: set[int] = field(default_factory=set)
@@ -49,6 +50,7 @@ class StreamMixer:
         self.pending: dict[str, Speech] = {}
         self.active: dict[str, set[int]] = {}
         self.formats: dict[int, tuple[str | None, AudioFormat]] = {}
+        self.sessions: dict[int, str | None] = {}
         self.preparing: set[Speech] = set()
         self.hooks: dict[str, tuple[Any, Any]] = {}
         self.closed = False
@@ -70,7 +72,9 @@ class StreamMixer:
             fmt = values.get("pcm_format") or values["stream"].pcm_format
             # Flow spans multiple items. Per-item streams must match the selected track.
             item_id = item.queue_item_id if item is not None else None
-            return self.mix(queue_id, item_id, fmt, original(*args, **kwargs))
+            return self.mix(
+                queue_id, item_id, fmt, original(*args, **kwargs), values.get("session_id")
+            )
 
         return wrapped
 
@@ -98,37 +102,48 @@ class StreamMixer:
             speech.conversions[key] = asyncio.create_task(self._convert(speech.pcm, fmt))
         return speech.conversions[key]
 
-    async def wait_active(self, queue_id: str, seconds: float) -> bool:
+    def _session(self, queue_id: str) -> str | None:
+        mass = getattr(self.streams, "mass", None)
+        data = mass.player_queues.queue_data_or_none(queue_id) if mass is not None else None
+        return data.session_id if data else None
+
+    def _receivers(self, queue_id: str, item_id: str | None, session_id: str | None) -> set[int]:
+        return {
+            receiver
+            for receiver in self.active.get(queue_id, ())
+            if (item_id is None or self.formats[receiver][0] in (None, item_id))
+            and (session_id is None or self.sessions[receiver] in (None, session_id))
+        }
+
+    async def wait_active(self, queue_id: str, seconds: float, item_id: str | None = None) -> bool:
         try:
             async with asyncio.timeout(seconds):
-                while not self.active.get(queue_id) and not self.closed:
+                while (
+                    not self._receivers(queue_id, item_id, self._session(queue_id))
+                    and not self.closed
+                ):
                     await asyncio.sleep(0.05)
         except TimeoutError:
             return False
-        return bool(self.active.get(queue_id))
+        return bool(self._receivers(queue_id, item_id, self._session(queue_id)))
 
     async def play(self, queue_id: str, item_id: str, pcm: bytes) -> None:
         if not pcm or len(pcm) % 2:
             raise MusicAssistantError("Invalid speech PCM")
         self.cancel(queue_id)
-        speech = Speech(item_id, pcm)
+        speech = Speech(item_id, pcm, self._session(queue_id))
         self.preparing.add(speech)
         try:
             # Conversion happens on the caller task while the music producer keeps yielding.
             conversions = [
                 self._conversion(speech, self.formats[receiver][1])
-                for receiver in self.active.get(queue_id, ())
-                if self.formats[receiver][0] in (None, item_id)
+                for receiver in self._receivers(queue_id, item_id, speech.session_id)
             ]
             if conversions:
                 await asyncio.gather(*conversions)
             if self.closed:
                 raise MusicAssistantError("MusicBuddy stream mixer is closed")
-            speech.receivers = {
-                receiver
-                for receiver in self.active.get(queue_id, ())
-                if self.formats[receiver][0] in (None, item_id)
-            }
+            speech.receivers = self._receivers(queue_id, item_id, speech.session_id)
             self.pending[queue_id] = speech
             self.preparing.discard(speech)
             async with asyncio.timeout(len(pcm) / 48000 + 45):
@@ -160,14 +175,20 @@ class StreamMixer:
         return bytes(chunks)
 
     async def mix(
-        self, queue_id: str, item_id: str | None, fmt: AudioFormat, source: AsyncGenerator[bytes]
+        self,
+        queue_id: str,
+        item_id: str | None,
+        fmt: AudioFormat,
+        source: AsyncGenerator[bytes],
+        session_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         state = Playback()
         receiver = id(state)
         self.active.setdefault(queue_id, set()).add(receiver)
         self.formats[receiver] = item_id, fmt
+        self.sessions[receiver] = session_id
         waiting = self.pending.get(queue_id)
-        if waiting and item_id in (None, waiting.item_id):
+        if waiting and receiver in self._receivers(queue_id, waiting.item_id, waiting.session_id):
             waiting.receivers.add(receiver)
         frame_size = fmt.channels * (fmt.bit_depth // 8)
         try:
@@ -178,6 +199,10 @@ class StreamMixer:
                         self.closed
                         or speech is None
                         or (item_id is not None and item_id != speech.item_id)
+                        or (
+                            speech.session_id is not None
+                            and session_id not in (None, speech.session_id)
+                        )
                     ):
                         if state.gain != 1.0:
                             # Finish releasing the ducking even after a toggle or cancelled clip.
@@ -227,9 +252,11 @@ class StreamMixer:
                             speech.finished.set()
         finally:
             self.formats.pop(receiver, None)
+            self.sessions.pop(receiver, None)
             receivers = self.active[queue_id]
             receivers.discard(receiver)
-            if waiting := self.pending.get(queue_id):
+            # A draining old stream cannot complete a clip it never received.
+            if (waiting := self.pending.get(queue_id)) and receiver in waiting.receivers:
                 waiting.receivers.discard(receiver)
                 if waiting.receivers <= waiting.completed:
                     waiting.finished.set()
