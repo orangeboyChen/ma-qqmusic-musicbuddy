@@ -361,3 +361,66 @@ async def test_external_song_preparation_uses_the_native_business_operation():
     call.return_value = {"code": 9}
     with pytest.raises(MusicBuddyError, match="preparation failed"):
         await MusicBuddy(call).prepare_song("session", 42)
+
+
+async def test_public_progress_callback_precedes_final_reply_and_marks_replacement():
+    seen = []
+
+    async def call(module, method, params):
+        if method == "AiAssist":
+            return {"sessionID": "s", "respMsg": {"msgId": "m"}}
+        if params["lastChunkIdx"] == 0:
+            return {
+                "retCode": 1,
+                "respMsg": [
+                    {**chunk(1, ""), "agentState": {"agentStateText": "First public stage"}}
+                ],
+            }
+        assert seen[-1][0] == ("First public stage",)
+        return {
+            "retCode": 1,
+            "respMsg": [
+                {
+                    **chunk(
+                        2,
+                        '<agent-step step-name="Public label">Public status</agent-step>'
+                        "<agent-text>Answer</agent-text>",
+                        True,
+                    ),
+                    "msgType": 1001,
+                }
+            ],
+        }
+
+    result = await MusicBuddy(call).chat(
+        None, "Test", on_progress=lambda *event: seen.append(event)
+    )
+    assert "Answer" in result.reply
+    assert seen[-1][0] == ("Public label", "Public status") and seen[-1][2] is True
+    assert all(event[1] > 0 for event in seen)
+
+
+async def test_history_retains_song_type_and_stable_opaque_ids():
+    content = {
+        "type": 0,
+        "items": [{"itemId": 42, "mainText": "Song", "songData": {"id": 42, "type": 1}}],
+    }
+    encoded = base64.b64encode(json.dumps(content).encode()).decode()
+    call = AsyncMock(
+        return_value={
+            "msgList": [
+                {
+                    "msgType": 2,
+                    "msgId": "private-message",
+                    "msgTimestampMs": 123,
+                    "text": '《Song》<music-content data="' + encoded + '"/>',
+                }
+            ]
+        }
+    )
+    first = await MusicBuddy(call).history("private-session")
+    second = await MusicBuddy(call).history("private-session")
+    assert first == second
+    assert first[0]["songs"] == [{"id": 42, "title": "Song", "type": 1}]
+    assert first[0]["msgId"].startswith("mb-history-")
+    assert "private" not in str(first)

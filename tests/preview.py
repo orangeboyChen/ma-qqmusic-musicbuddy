@@ -1,13 +1,16 @@
 """Run the real plugin page and its handlers on an offline test host."""
 
 import argparse
+import asyncio
 from base64 import b64decode
 from copy import deepcopy
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
+from music_assistant_models.enums import MediaType
 
 from qqmusic_musicbuddy.client import MusicBuddyError, Narration, Program, Song
 
@@ -29,7 +32,7 @@ FIXTURE_COVERS = {
 class FixtureBuddy:
     """Return safe, deterministic recommendation fixtures."""
 
-    async def chat(self, session_id, prompt, *, limit, scene="", intent=""):
+    async def chat(self, session_id, prompt, *, limit, scene="", intent="", on_progress=None):
         if not session_id:
             return Program("preview-session", (), "你好。说说今天想听的歌。")
         return Program(
@@ -65,7 +68,27 @@ class FixtureBuddy:
 def preview(monkeypatch):
     """Expose the plugin under a sandboxed provider-page path."""
     rig = make_rig(monkeypatch)
+
+    def fixture_task(coroutine, **_):
+        if coroutine.cr_code.co_name == "_run_chat":
+            return asyncio.create_task(coroutine)
+        coroutine.close()
+        return None
+
+    rig.provider.mass.create_task = fixture_task
     main_queue = rig.queues.get("speaker")
+    for item in rig.queues.items("speaker"):
+        item.media_item.media_type = MediaType.TRACK
+        item.media_item.item_id = item.queue_item_id
+        item.media_item.provider = "library"
+    rig.provider.mass.music = SimpleNamespace(
+        get_item=AsyncMock(return_value=SimpleNamespace(favorite=False))
+    )
+    rig.account._musicid = "preview"
+    rig.account._ensure_user_euin = AsyncMock(return_value="preview")
+    rig.account._qq_user = SimpleNamespace(
+        get_fav_song=AsyncMock(return_value=SimpleNamespace(songs=[], total=0))
+    )
     choices = [main_queue]
     for queue_id, name, available in (
         ("bedroom", "卧室 · 小爱音箱", True),

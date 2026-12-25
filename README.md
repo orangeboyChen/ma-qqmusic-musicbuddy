@@ -41,13 +41,17 @@ The view uses classic mode, without companion role switching.
 
 Scene selection is remembered per MA user. Choosing a different scene uses the original new-conversation recommendation flow with that scene; restoring a saved selection does not send an extra chat turn.
 
-Try asking for a recommendation. A returned playlist replaces the queue and immediately starts its first track, preserving recommendation order. Tap a song in chat or the diary to play it directly. MA uses the existing queue item or inserts the selection and starts it immediately. When only a title is available, the first exact match may be a different recording.
+Try asking for a recommendation. A returned playlist replaces the queue and immediately starts its first track, preserving recommendation order. Tap a song in chat or the diary to play it directly. Each message retains its own song ID and type, including restored history. MA plays an existing queue item or inserts the selection and starts it immediately. A title without an ID first matches the current queue; ambiguous catalog matches require a more specific request.
+
+Chat displays QQ's public progress stages while the reply is pending. Reply polling waits for changes and does not create additional chat messages. The original view controls the thinking indicator and elapsed time.
+
+Hearts read the selected QQ account's existing “My Likes” and write changes through that account's SDK. Other-source queue tracks use the calling user's MA favorites. Failed writes restore the previous state. Editing favorites requires library-write permission; another user's shared QQ source cannot be edited. Click the album cover to open MA's fullscreen player for the selected playback device, on desktop or phone.
 
 On phones, swipe left for chat, swipe right to return and tap the list icon for the queue sheet. Use the weather panel to select a city manually when the MA sandbox blocks device location.
 
 With spoken introductions enabled, tracks from other sources also try QQ narration. The plugin searches the selected QQ source by title and artist, then checks recording version, artists, album and duration (or a matching ISRC). Confident matches are passed to QQ's native `UpdateSongText` preparation operation before requesting the selected voice. Playback stays on the original source with its artwork and lyrics. Missing or conflicting metadata, unmatched tracks and unavailable QQ speech are skipped. Matches are cached for six hours, misses for five minutes; no QQ music stream is fetched for matching. Cross-source narration does not enable QQ queue continuation for that source.
 
-When the remaining queue, including the current track, reaches four songs, background continuation uses the native QQ `continue` intent and appends recommendations without interrupting playback. It works with the page closed and speech disabled. Failed attempts retry on playback events after at least 60 seconds; disabling MusicBuddy, stopping playback or changing sessions discards obsolete results.
+When the remaining queue, including the current track, reaches four songs, background continuation uses the native QQ `continue` intent and appends recommendations without interrupting playback. The open view also refreshes conversation history and follow-up suggestions. It works with the page closed and speech disabled. Failed attempts retry on playback events after at least 60 seconds; disabling MusicBuddy, stopping playback or changing sessions discards obsolete results.
 
 Replacing the queue after a chat recommendation retries transient failures up to three attempts, with a 15-second timeout per attempt. It reuses resolved metadata and checks whether MA already applied the playlist before retrying playback. Changing the player, conversation, switch or queue cancels obsolete retries.
 

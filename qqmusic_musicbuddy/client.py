@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from time import monotonic, time
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 ASSISTANT_MODULE = "music.aiAssistant.AiAssistantCtrlCenter"
 NARRATION_MODULE = "music.modio.ModioSong"
@@ -25,6 +25,12 @@ SCENES = frozenset({"work", "relax", "sleep", "exercise", "travel"})
 CHAT_INTENTS = frozenset({"plan_today", "welcomeback"})
 
 Call = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+ProgressCallback = Callable[[tuple[str, ...], int, bool], None]
+
+
+def history_key(session: str, message: str) -> str:
+    """Give the view a stable local identifier without exposing QQ message ids."""
+    return "mb-history-" + uuid5(NAMESPACE_URL, session + ":" + message).hex
 
 
 class MusicBuddyError(Exception):
@@ -37,6 +43,10 @@ class Song:
 
     id: int
     title: str
+    type: int = 0
+
+    def public(self) -> dict[str, Any]:
+        return {"id": self.id, "title": self.title, **({"type": self.type} if self.type else {})}
 
 
 @dataclass(frozen=True)
@@ -105,7 +115,17 @@ def _songs_from_content(content: dict[str, Any]) -> tuple[Song, ...]:
                 and int(song_id) > 0
             ):
                 title = item.get("mainText")
-                songs.append(Song(int(song_id), title if isinstance(title, str) else ""))
+                audio = item.get("audio_play_list") or {}
+                info = audio.get("info") if isinstance(audio, dict) else None
+                info = info or item.get("songData") or item.get("song_data") or {}
+                kind = info.get("type", 0) if isinstance(info, dict) else 0
+                songs.append(
+                    Song(
+                        int(song_id),
+                        title if isinstance(title, str) else "",
+                        kind if type(kind) is int and 0 <= kind <= 255 else 0,
+                    )
+                )
                 break
     return tuple(songs)
 
@@ -125,6 +145,7 @@ class MusicBuddy:
         limit: int = 2,
         scene: str = "",
         intent: str = "",
+        on_progress: ProgressCallback | None = None,
     ) -> Program:
         """Send a turn and consume its chunks in order."""
         if intent == "proactive" or prompt.strip() == "轮询请求":
@@ -143,7 +164,7 @@ class MusicBuddy:
             state["chatInterface"] = 3
         else:
             state.update(chatInterface=4, userInputType=2)
-        return await self._turn(session_id, prompt, client_key, hint, state, limit)
+        return await self._turn(session_id, prompt, client_key, hint, state, limit, on_progress)
 
     async def continue_program(
         self, session_id: str, current_song_id: int, *, context: dict[str, Any] | None = None
@@ -166,6 +187,7 @@ class MusicBuddy:
         hint: dict[str, Any],
         state: dict[str, Any],
         limit: int,
+        on_progress: ProgressCallback | None = None,
     ) -> Program:
         try:
             async with asyncio.timeout(MAX_POLL_SECONDS):
@@ -191,7 +213,9 @@ class MusicBuddy:
                 else:
                     if not isinstance(message_id, str) or not message_id:
                         raise MusicBuddyError("MusicBuddy did not issue a reply message ID")
-                    songs, reply, progress, thinking, answer = await self._poll(message_id, message)
+                    songs, reply, progress, thinking, answer = await self._poll(
+                        message_id, message, on_progress
+                    )
         except TimeoutError as err:
             raise MusicBuddyError("MusicBuddy did not complete its reply in time") from err
         returned_session = response.get("sessionID", session_id)
@@ -243,10 +267,18 @@ class MusicBuddy:
                 songs, text = (), MUSIC_CONTENT.sub("", text).strip()
             messages.append(
                 {
+                    "msgId": history_key(
+                        session_id,
+                        str(
+                            entry.get("msgId")
+                            or entry.get("msgID")
+                            or (str(entry.get("msgTimestampMs")) + str(entry["msgType"]) + text)
+                        ),
+                    ),
                     "msgType": entry["msgType"],
                     "msgTimestampMs": entry.get("msgTimestampMs"),
                     "text": text,
-                    "songs": [{"id": s.id, "title": s.title} for s in songs],
+                    "songs": [s.public() for s in songs],
                     "hintPayload": json.dumps({"intent": intent}) if intent else "",
                 }
             )
@@ -281,7 +313,7 @@ class MusicBuddy:
         ]
 
     async def _poll(
-        self, message_id: str, initial: dict[str, Any]
+        self, message_id: str, initial: dict[str, Any], on_progress: ProgressCallback | None = None
     ) -> tuple[tuple[Song, ...], str, tuple[str, ...], int, int]:
         text = _chunk_text(initial)
         initial_index = initial.get("chunkIdx")
@@ -294,6 +326,10 @@ class MusicBuddy:
         progress = list(_chunk_progress(initial))
         thinking = int(time() * 1000) if progress or "<agent-step" in text else 0
         answer = 0
+        if on_progress:
+            on_progress(
+                tuple(progress) + _thinking_steps(text), thinking or int(time() * 1000), False
+            )
         while True:
             response = await self._call(
                 ASSISTANT_MODULE,
@@ -335,6 +371,12 @@ class MusicBuddy:
                     fragments.append(text)
                     songs.extend(_chunk_songs(chunk))
                     progress.extend(_chunk_progress(chunk))
+                    if on_progress:
+                        on_progress(
+                            _chunk_progress(chunk) + _thinking_steps("".join(fragments)),
+                            arrived,
+                            chunk.get("msgType") in (1001, 1002),
+                        )
                     seen_index = cursor = index
                 if final and index >= cursor:
                     tracks, reply = _parse_reply("".join(fragments), songs)
@@ -490,3 +532,24 @@ def _parse_reply(text: str, structured_songs: Iterable[Song]) -> tuple[tuple[Son
         for song in _song_marker(marker[1]):
             songs.setdefault(song.id, song)
     return tuple(songs.values()), MUSIC_CONTENT.sub("", text).strip()
+
+
+_AGENT_STEP = re.compile(
+    r"<agent[-\u2010-\u2015\u2212]step\b([^>]*)>([\s\S]*?)</agent[-\u2010-\u2015\u2212]step>"
+)
+_STEP_NAME = re.compile(r"\bstep-name\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+
+
+def _thinking_steps(text: str) -> tuple[str, ...]:
+    """Read only the public step labels/text rendered by QQ's original view."""
+    steps: list[str] = []
+    for match in _AGENT_STEP.finditer(text):
+        name = _STEP_NAME.search(match[1])
+        for value in (
+            (name[1] or name[2]) if name else "",
+            re.sub(r"</?agent-text[^>]*>", "", match[2]),
+        ):
+            value = value.strip()
+            if value and value not in steps:
+                steps.append(value)
+    return tuple(steps)

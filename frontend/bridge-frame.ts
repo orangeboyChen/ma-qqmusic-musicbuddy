@@ -2,15 +2,17 @@
 import {bindChatAvailability} from "./chat";
 import {playerPicker} from "./players";
 import {bindPhoneView} from "./mobile";
-import type {PlayerChoice, PlayerSnapshot, Weather} from "./api";
+import type {PlayerChoice, PlayerSnapshot, ReplyPoll, Weather} from "./api";
 
-type FrameState = {scene: string; weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
-type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string}>};
-type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string} |
-  {action: "scene"; scene: string} |
+type FrameState = {dialogRevision: string; scene: string; weatherCity: string; players: PlayerChoice[]; selectedPlayer: string | null; accountKey: string; enabled: boolean; queue: PlayerSnapshot; selectedVoice: string | null};
+type Reply = {thinking_ms?: number; answer_ms?: number; queue?: PlayerSnapshot; turn: string; reply: string; progress?: string[]; songs: Array<{id: number; title: string; type?: number}>};
+type FrameCommand = {action: "player"; queueId: string} | {action: "state" | "history" | "timbres"} | {action: "chat"; text: string; newSession: boolean; scene: string; intent: string; clientKey: string} |
+  {action: "scene"; scene: string} | {action: "poll"; turn: string; cursor: number} | {action: "abort"; turn: string} |
+  {action: "now-playing"} |
+  {action: "favorites"; songs: Array<{id: number; type: number}>; favorite?: boolean} |
   {action: "enable"; enabled: boolean} | {action: "hints"; turn: string} |
   {action: "voice"; voice: string | null} | {action: "weather"; city: string} |
-  {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string} |
+  {action: "transport"; item: string | null; seek: number | null; songId?: number; title?: string; songType?: number} |
   {action: "companion"; operation: "config" | "songs" | "story"; cursor: string};
 type ServiceCall = {module: string; method: string; param?: Record<string, unknown>};
 type NativeCall = {cmd: string; params?: Record<string, unknown>; callback?: (data: object) => void};
@@ -115,20 +117,48 @@ function chatContext(hint: unknown, fallback: string) {
 }
 
 function adapters(send: ReturnType<typeof client>, state: FrameState) {
+  const favorites = new Map<string, boolean>();
+  let favoriteRead: Promise<void> | undefined;
+  let favoriteSampled = 0;
+  let favoriteRetry = 0;
+  const favoriteKey = (id: number, type: number) => String(type) + ":" + String(id);
+  function queryFavorites(songs: Array<{id: number; type: number}>, callback: (value: object) => void) {
+    void send<{state: boolean[]}>({action: "favorites", songs}).then((data) => {
+      songs.forEach((song, index) => { if (typeof data.state[index] === "boolean") favorites.set(favoriteKey(song.id, song.type), data.state[index]); });
+      callback({code: 0, data});
+    }).catch(() => { callback({code: -1}); });
+  }
+  function refreshFavorites(force = false): Promise<void> {
+    if (favoriteRead) return force ? favoriteRead.then(() => refreshFavorites(true)) : favoriteRead;
+    const songs = state.queue.tracks.map(({id}) => ({id, type: maQueueSongType}));
+    if (!songs.length || (!force && (performance.now() < favoriteRetry ||
+        (performance.now() - favoriteSampled < 120000 &&
+        songs.every(({id, type}) => favorites.has(favoriteKey(id, type))))))) return Promise.resolve();
+    favoriteRead = (async () => {
+      for (let offset = 0; offset < songs.length; offset += 100) {
+        const batch = songs.slice(offset, offset + 100);
+        const data = await send<{state: boolean[]}>({action: "favorites", songs: batch});
+        batch.forEach(({id, type}, index) => { favorites.set(favoriteKey(id, type), data.state[index] === true); });
+      }
+      favoriteSampled = performance.now();
+      for (const listener of listeners) listener(playerState());
+    })().catch(() => { favoriteRetry = performance.now() + 30000; })
+      .finally(() => { favoriteRead = undefined; });
+    return favoriteRead;
+  }
   let scene = state.scene === "default" ? "" : state.scene;
   let sceneWrite = Promise.resolve();
   let viewSession = "ma-musicbuddy";
-  const knownTitles = new Set<string>();
-  function normalize(title: string) {
-    return title.replace(/^《|》$/gu, "").replace(/\s+|[（(][^（）()]*[）)]/gu, "").toLowerCase();
-  }
   // Rebuild only the title-to-ID bindings the QQ view needs. Never pass along
   // stream URLs, deep links, tracking data or the full upstream message.
-  function dialogText(text: string, songs: Reply["songs"] = []) {
+  function dialogText(text: string, songs: Reply["songs"] = [], stages: string[] = []) {
+    if (stages.length && !/<agent[-\u2010-\u2015\u2212]step/u.test(text)) {
+      const steps = stages.join("\n").replaceAll("<", "＜").replaceAll(">", "＞");
+      text = "<agent-step>" + steps + "</agent-step><agent-text>" + text + "</agent-text>";
+    }
     if (!songs.length || !text.includes("《")) return text;
-    const items = songs.map(({id, title}) => {
-      knownTitles.add(normalize(title));
-      return {itemId: id, mainText: title};
+    const items = songs.map(({id, title, type = 0}) => {
+      return {itemId: id, mainText: title, songData: {id, type}};
     });
     const bytes = new TextEncoder().encode(JSON.stringify({type: 0, items}));
     return text + '<music-content data="' + btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")) + '"/>';
@@ -146,57 +176,56 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const now = 1000 * elapsed + (playing ? performance.now() - sampled : 0);
     return {currentTime: Math.round(Math.min(totalDuration, now)), totalDuration};
   }
-  let finalChunk: {msgId: string; msgTimestampMs: number; text: string} | undefined;
   async function service({module, method, param = {}}: ServiceCall) {
     if (module === assistant && method === "GetSessionHistory") {
-      const history = await send<Array<{text: string; msgType: number; songs?: Reply["songs"]}>>({action: "history"});
-      const msgList = history.map(({songs, ...message}) => ({
-        ...message, text: message.msgType === 2 ? dialogText(message.text, songs) : message.text,
+      const history = await send<Array<{text: string; msgType: number; progress?: string[]; songs?: Reply["songs"]}>>({action: "history"});
+      const msgList = history.map(({songs, progress, ...message}) => ({
+        ...message, text: message.msgType === 2 ? dialogText(message.text, songs, progress) : message.text,
       }));
       if (!state.enabled && !msgList.length) document.body.dataset.empty = "true";
       return {code: 0, data: {retCode: 0, msgList}};
     }
-    if (module === assistant && method === "PollMessageChunk" && finalChunk && param.msgID === finalChunk.msgId) {
-      const chunk = finalChunk;
-      finalChunk = undefined;
-      return {code: 0, data: {retCode: 1, respMsg: [{...chunk, chunkIdx: 1, isLastChunk: 1}]}};
+    if (module === assistant && method === "AbortMessage" && typeof param.msgID === "string") {
+      await send({action: "abort", turn: param.msgID}).catch(() => {});
+      return {code: 0, data: {retCode: 0}};
+    }
+    if (module === assistant && method === "PollMessageChunk" && typeof param.msgID === "string") {
+      try {
+        const requestedAt = performance.now();
+        const data = await send<ReplyPoll>({action: "poll", turn: param.msgID,
+          cursor: typeof param.lastChunkIdx === "number" ? param.lastChunkIdx : 0});
+        if (!data.chunks.length) await new Promise((resolve) => window.setTimeout(resolve,
+          Math.max(0, 500 - (performance.now() - requestedAt))));
+        if (data.result?.queue) {
+          adopt(data.result.queue);
+          for (const callback of listeners) callback(playerState());
+        }
+        const respMsg = data.chunks.map(({songs, progress: stages, ...chunk}) => ({
+          ...chunk, text: dialogText(chunk.text, songs, stages),
+        }));
+        return {code: 0, data: {retCode: respMsg.length ? 1 : 0, respMsg}};
+      } catch (error) {
+        return {code: -1, msg: error instanceof Error ? error.message : "回复读取失败。"};
+      }
     }
     if (module === assistant && method === "AiAssist" && typeof param.userMsgText === "string") {
       try {
         const context = chatContext(param.hintPayload, scene);
         if (context.intent === "proactive" || param.userMsgText.trim() === "轮询请求") {
-          // QQ's background probe must never become an ordinary utterance.
           throw new Error("No background message");
         }
         if (!state.enabled) return {code: -1, msg: "请先打开右上角的音乐搭子。"};
         await sceneWrite;
-        const result = await send<Reply>({
+        const result = await send<{turn: string; started_ms: number}>({
           action: "chat", text: param.userMsgText, newSession: !param.sessionID,
+          clientKey: typeof param.userMsgClientKey === "string" ? param.userMsgClientKey : "",
           ...context,
         });
         if (!param.sessionID) viewSession = "ma-musicbuddy-" + result.turn;
-        if (result.queue) {
-          adopt(result.queue);
-          const update = playerState();
-          for (const callback of listeners) callback(update);
-        }
-        const reply = dialogText(result.reply, result.songs);
-        const split = reply.indexOf("<agent-text");
-        finalChunk = undefined;
-        if (result.thinking_ms && result.answer_ms && split > 0) {
-          finalChunk = {msgId: result.turn, text: reply.slice(split), msgTimestampMs: result.answer_ms};
-        }
-        return {
-          code: 0,
-          data: {
-            retCode: 0, sessionID: viewSession, userMsgID: param.userMsgClientKey,
-            respMsg: {
-              text: finalChunk ? reply.slice(0, split) : reply, msgId: result.turn, chunkIdx: 0,
-              isLastChunk: finalChunk ? 0 : 1, msgTimestampMs: result.thinking_ms || Date.now(),
-              ...(result.progress?.length ? {agentState: {agentStateText: result.progress.join("\n")}} : {}),
-            },
-          },
-        };
+        return {code: 0, data: {retCode: 0, sessionID: viewSession,
+          userMsgID: param.userMsgClientKey,
+          respMsg: {text: "", msgId: result.turn, chunkIdx: 0, isLastChunk: 0,
+            msgTimestampMs: result.started_ms}}};
       } catch (error) {
         return {code: -1, msg: error instanceof Error ? error.message : "音乐搭子暂时没有回应。"};
       }
@@ -257,9 +286,11 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     const songList = tracks.map((track) => ({
       id: track.id, name: track.title, singer: track.artist,
       imgUrl: coverUrl(track.cover), type: maQueueSongType,
+      ...(favorites.has(favoriteKey(track.id, maQueueSongType)) ? {favorite: favorites.get(favoriteKey(track.id, maQueueSongType)), liked: favorites.get(favoriteKey(track.id, maQueueSongType))} : {}),
     }));
     return {
       cmd: 3, songList, description: state.queue.description ?? "", status: playing ? 1 : 0, currentSongInfo: songList[index],
+      favorite: favorites.get(favoriteKey(current_id ?? 0, maQueueSongType)),
       playProgress: progress(),
     };
   }
@@ -278,6 +309,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
   let clock: number | undefined;
   let refreshing = false;
   function subscribe(listener: StateListener) {
+    void refreshFavorites();
     listeners.add(listener);
     queueMicrotask(() => { if (listeners.has(listener)) listener(playerState()); });
     clock ??= window.setInterval(() => {
@@ -289,8 +321,11 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       if (refreshing || document.hidden) return;
       refreshing = true;
       const started = revision;
-      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity, scene: selectedScene}) => {
+      void send<FrameState>({action: "state"}).then(({queue, enabled, selectedVoice, players, selectedPlayer, weatherCity, scene: selectedScene, dialogRevision}) => {
         if (started !== revision) return;
+        const refreshDialog = !!dialogRevision && dialogRevision !== state.dialogRevision;
+        state.dialogRevision = dialogRevision;
+        if (refreshDialog) for (const callback of listeners) callback({cmd: 4, activated: true});
         state.weatherCity = weatherCity;
         state.players = players;
         state.selectedPlayer = selectedPlayer;
@@ -310,6 +345,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
         const {elapsed, ...current} = queue;
         const unchanged = !voiceChanged && !sceneChanged && JSON.stringify(previous) === JSON.stringify(current);
         adopt(queue);
+        void refreshFavorites();
         if (unchanged && (queue.playing || elapsed === previousTime)) return;
         const update = {
           ...playerState(),
@@ -361,18 +397,39 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     form.dispatchEvent(new SubmitEvent("submit", {bubbles: true, cancelable: true, submitter: button}));
   }, true);
 
-  // QQ renders a song button even when a reply mentions a title without an ID.
-  document.addEventListener("click", (event) => {
-    const button = event.target instanceof Element && event.target.closest(".ai_radio_dialog_song_title");
-    if (!button) return;
-    const title = button.textContent.trim().replace(/^《|》$/gu, "");
-    if (!title || knownTitles.has(normalize(title))) return;
-    event.stopPropagation();
-    transport({action: "transport", item: null, seek: null, title});
-  }, true);
+  // Use QQ's per-message title binding, including for history. A global title
+  // cache confuses unbound mentions with songs from an unrelated older reply.
+  function viewProps(props: unknown): unknown {
+    if (!props || typeof props !== "object" || !("onPlayDialogSong" in props) ||
+        typeof props.onPlayDialogSong !== "function") return props;
+    return {...props, onPlayDialogSong: (binding: {songTitle: string; queueItem?: {songId: number; songType: number}}) => {
+      const song = binding.queueItem;
+      if (song && Number.isSafeInteger(song.songId) && song.songId > 0) {
+        transport({action: "transport", item: null, seek: null, songId: song.songId, songType: song.songType});
+      } else if (binding.songTitle) {
+        transport({action: "transport", item: null, seek: null, title: binding.songTitle});
+      }
+    }};
+  }
 
   function native({cmd, params, callback}: NativeCall) {
     if (cmd !== "AIRadioUpdate" || !params) return;
+    if (params.cmd === 5 && typeof params.songId === "number" && typeof params.type === "number" && typeof params.favorite === "boolean") {
+      const {songId: id, type, favorite} = params;
+      const key = favoriteKey(id, type);
+      const previous = favorites.get(key);
+      void send<{state: boolean[]}>({action: "favorites", songs: [{id, type}], favorite}).then(async ({state: values}) => {
+        favorites.set(key, values[0] === true);
+        await refreshFavorites(true);
+        callback?.(playerState());
+      }).catch(() => {
+        if (previous !== undefined) favorites.set(key, previous);
+        const restored = playerState();
+        callback?.(restored);
+        for (const listener of listeners) listener(restored);
+      });
+      return;
+    }
     const selectedScene = params.scene && typeof params.scene === "object" && "scene_mode" in params.scene
       ? params.scene.scene_mode
       : params.setting && typeof params.setting === "object" && "currentSceneId" in params.setting
@@ -423,8 +480,8 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
     if (params.cmd === 1 || (params.cmd === 2 && typeof params.seek === "number")) {
       const songId = Number(params.songId);
       const seek = typeof params.seek === "number" ? params.seek : null;
-      if (params.type === 0 && Number.isSafeInteger(songId) && songId > 0 && seek === null) {
-        transport({action: "transport", item: null, seek, songId}, callback);
+      if (params.type !== maQueueSongType && Number.isSafeInteger(songId) && songId > 0 && seek === null) {
+        transport({action: "transport", item: null, seek, songId, songType: typeof params.type === "number" ? params.type : 0}, callback);
         return;
       }
       const track = state.queue.tracks.find((entry) => entry.id === (songId || state.queue.current_id));
@@ -432,7 +489,7 @@ function adapters(send: ReturnType<typeof client>, state: FrameState) {
       else callback?.(playerState());
     }
   }
-  return {Service, native, subscribe, unsubscribe, mountPicker: (root: HTMLElement) => { picker.mount(root); }};
+  return {Service, native, subscribe, unsubscribe, viewProps, queryFavorites, mountPicker: (root: HTMLElement) => { picker.mount(root); }};
 }
 
 async function mount(root: HTMLElement) {
@@ -506,6 +563,8 @@ async function mount(root: HTMLElement) {
         const player = exports.a as NativeEvents;
         player.onAIRadioUpdate = bridge.subscribe;
         player.offAIRadioUpdate = bridge.unsubscribe;
+        Object.assign(player, {showSingleSongWindow: () => { void send({action: "now-playing"}).catch(() => {}); }});
+        Object.assign(player, {querySongsILikeState: bridge.queryFavorites});
       };
     }
     const originalView = modules[623];
@@ -515,6 +574,16 @@ async function mount(root: HTMLElement) {
         const viewDependencies = new Proxy(require, {
           apply(load, _receiver, args: [number]) {
             const dependency = load(args[0]);
+            if (args[0] === 0) {
+              return new Proxy(dependency, {
+                get(target, key) {
+                  const value: unknown = Reflect.get(target, key);
+                  if (key !== "createElement" || typeof value !== "function") return value;
+                  return (component: unknown, props: unknown, ...children: unknown[]) =>
+                    Reflect.apply(value, target, [component, bridge.viewProps(props), ...children]) as unknown;
+                },
+              });
+            }
             // The diary uses the login helper to gate reads and namespace view settings.
             // Only expose the MA source identifier. The sandbox has no QQ cookies.
             if (args[0] === 489) {

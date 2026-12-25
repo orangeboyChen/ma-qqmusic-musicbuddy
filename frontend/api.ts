@@ -5,6 +5,7 @@ const queueTrack = z.object({
   id: z.int(), queue_item_id: z.string(), title: z.string(), artist: z.string(), duration: z.number(), cover: z.string(),
 });
 const queue = z.object({
+  player_id: z.optional(z.string()),
   description: z.optional(z.string()), tracks: z.array(queueTrack), current_id: z.nullable(z.int()), elapsed: z.number(), playing: z.boolean(),
 });
 export type PlayerSnapshot = z.output<typeof queue>;
@@ -13,6 +14,7 @@ const player = z.object({id: z.string(), name: z.string(), available: z.boolean(
 export type PlayerChoice = z.output<typeof player>;
 const pageState = z.object({
   scene: z.optional(z.string()),
+  dialog_revisions: z.optional(z.record(z.string(), z.string())),
   weather_city: z.optional(z.string()),
   players: z.array(player), selected_player: z.nullable(z.string()),
   accounts: z.array(option), enabled: z.optional(z.boolean()),
@@ -21,7 +23,7 @@ const pageState = z.object({
   queue,
 });
 
-const song = z.object({id: z.int(), title: z.string()});
+const song = z.object({id: z.int(), title: z.string(), type: z.optional(z.int())});
 const weather = z.object({
   AreaName: z.optional(z.string()), Phenomena: z.optional(z.string()),
   Temperature: z.optional(z.string()), PhenomenaIcon: z.optional(z.string()),
@@ -34,6 +36,14 @@ const reply = z.object({
   progress: z.optional(z.array(z.string())),
   songs: z.array(song), queue: z.optional(queue), queue_error: z.optional(z.string()),
 });
+
+const publicChunk = z.object({
+  msgId: z.string(), chunkIdx: z.int(), text: z.string(), isLastChunk: z.int(),
+  msgTimestampMs: z.number(), msgType: z.optional(z.int()), songs: z.optional(z.array(song)),
+  progress: z.optional(z.array(z.string())),
+  agentState: z.optional(z.object({agentStateText: z.string()})),
+});
+export type ReplyPoll = {chunks: Array<z.output<typeof publicChunk>>; result?: z.output<typeof reply>};
 
 const serverError = z.object({error: z.string()});
 
@@ -50,7 +60,7 @@ function pageUrl(path: string) {
 async function request<T>(
   path: string,
   schema: z.ZodMiniType<T>,
-  body?: Record<string, string | number | boolean | null>,
+  body?: Record<string, unknown>,
 ): Promise<T> {
   const response = await fetch(
     pageUrl(path),
@@ -83,6 +93,9 @@ async function request<T>(
 }
 
 export const api = {
+  favorites(songs: Array<{id: number; type: number}>, accountId: string, favorite?: boolean) {
+    return request("favorites", z.object({state: z.array(z.boolean())}), {songs, account_id: accountId, favorite});
+  },
   pageUrl,
   load() {
     return request("state", pageState);
@@ -93,15 +106,26 @@ export const api = {
   selectPlayer(queueId: string) {
     return request("player", pageState, {queue_id: queueId});
   },
-  chat(message: string, accountId: string, newSession: boolean, scene: string, intent: string) {
-    return request("chat", reply, {message, account_id: accountId, new_session: newSession, scene, intent, sync_queue: true});
+  chat(message: string, accountId: string, newSession: boolean, scene: string, intent: string, clientKey: string) {
+    return request("chat/start", z.object({turn: z.string(), started_ms: z.number()}),
+      {message, account_id: accountId, new_session: newSession, scene, intent, client_key: clientKey, sync_queue: true});
+  },
+  async pollChat(turn: string, cursor: number): Promise<ReplyPoll> {
+    const data = await request("chat/poll", z.object({
+      chunks: z.array(publicChunk), result: z.optional(reply), error: z.optional(z.string()),
+    }), {turn, cursor});
+    if (data.error) throw new Error(data.error);
+    return data;
+  },
+  abortChat(turn: string) {
+    return request("chat/abort", z.object({}), {turn});
   },
   enable(enabled: boolean, accountId: string) {
     return request("enabled", z.object({enabled: z.boolean()}), {enabled, account_id: accountId});
   },
   history(accountId: string) {
     return request("history", z.array(z.object({
-      msgType: z.int(), songs: z.optional(z.array(song)), text: z.string(), msgTimestampMs: z.nullable(z.number()), hintPayload: z.string(),
+      msgType: z.int(), msgId: z.optional(z.string()), progress: z.optional(z.array(z.string())), songs: z.optional(z.array(song)), text: z.string(), msgTimestampMs: z.nullable(z.number()), hintPayload: z.string(),
     })), {account_id: accountId});
   },
   timbres(accountId: string) {
@@ -118,8 +142,8 @@ export const api = {
   weather(city: string, accountId: string, coordinates?: Coordinates) {
     return request("weather", weather, {city, account_id: accountId, ...coordinates});
   },
-  transport(item: string | null, seek: number | null, accountId: string, songId?: number, title?: string) {
-    return request("transport", queue, {item, seek, account_id: accountId, song_id: songId ?? null, title: title ?? null});
+  transport(item: string | null, seek: number | null, accountId: string, songId?: number, title?: string, songType = 0) {
+    return request("transport", queue, {item, seek, account_id: accountId, song_id: songId ?? null, title: title ?? null, song_type: songType});
   },
   companion(operation: string, cursor: string, accountId: string) {
     return request("companion", z.record(z.string(), z.unknown()), {operation, cursor, account_id: accountId});
